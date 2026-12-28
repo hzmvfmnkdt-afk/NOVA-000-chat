@@ -1,72 +1,215 @@
--- CHAT NOVA : مربوط بسيرفر Cloudflare Worker (جاهز للتشغيل مباشرة)
+-- NOVA CHAT V2 (مع نظام حماية ضد البوتات + حماية ضد السبام وكتم تلقائي 30 دقيقة)
 local env = (getgenv and getgenv()) or _G
 if env.CHATNOVA then pcall(env.CHATNOVA.destroy) end -- يمسح النسخة القديمة
-
 local Players = game:GetService("Players")
 local StarterGui = game:GetService("StarterGui")
 local TextChatService = game:GetService("TextChatService")
 local me = Players.LocalPlayer
-
-local Nova = {OnSend = nil}
+local Nova = {OnSend = nil} -- OnSend(text) تربطه بسيرفرك
 env.CHATNOVA = Nova
 local alive, users, saved = true, {me.Name}, {}
 local ADMINS = {MODEHR8 = true}
 local PASSWORD = "NOVA PP 000"
 local isAdmin = ADMINS[me.Name] == true
-local muted, flipped, banned = {}, {}, {}
+local muted, mutedUntil, flipped, banned = {}, {}, {}, {}
 local myColor, myEmoji = "#ffe600", ""
-
+-- === إعدادات الحماية (ضد السبام وضد البوتات) ===
+local SPAM_MUTE_SECONDS = 1800  -- كتم نص ساعه (30 دقيقة)
+local SPAM_WINDOW = 5           -- مدة المراقبة بالثواني
+local SPAM_MAX_MSGS = 4         -- أكثر من 4 رسائل خلال 5 ثواني = سبام
+local SPAM_REPEAT_MAX = 3       -- تكرار نفس الرسالة 3 مرات متتالية = سبام
+local MIN_MSG_INTERVAL = 1.0    -- أقل فرق بين رسالتين (ثانية)
+local BOT_BURST_INTERVAL = 0.45 -- فرق سريع جداً (توقيع بوت)
+local MAX_MSG_LEN = 250         -- أقصى طول للرسالة
+local MAX_NEWLINES = 4          -- أقصى عدد أسطر بالرسالة
+local MUTE_FILE = "chatnova_spam_mute.txt"
+local msgHistory = {} -- [name] = { times = {}, lastText = "", repeatCount = 0, lastAt = 0 }
+-- قراءة الكتم المحفوظ للاعب المحلي حتى ما يروح اذا طلع ورجع
+if isfile and readfile and isfile(MUTE_FILE) then
+local okR, raw = pcall(readfile, MUTE_FILE)
+if okR and raw then
+local untilTs = tonumber(raw)
+if untilTs and untilTs > os.time() then
+muted[me.Name] = true
+mutedUntil[me.Name] = untilTs
+else
+pcall(delfile, MUTE_FILE)
+end
+end
+end
+local function formatRemaining(sec)
+sec = math.max(0, math.floor(sec))
+local m = math.floor(sec / 60)
+local s = sec % 60
+return string.format("%02d:%02d", m, s)
+end
+local function isPlayerMuted(name)
+if ADMINS[name] then return false, 0 end
+local untilTs = mutedUntil[name]
+if untilTs then
+local rem = untilTs - os.time()
+if rem > 0 then
+return true, rem
+else
+mutedUntil[name] = nil
+muted[name] = nil
+if name == me.Name and delfile then
+pcall(delfile, MUTE_FILE)
+end
+end
+end
+if muted[name] then
+return true, 0
+end
+return false, 0
+end
+local function applySpamMute(name, reason, notifyChat)
+if ADMINS[name] or name == "Bot" then return end
+local untilTs = os.time() + SPAM_MUTE_SECONDS
+muted[name] = true
+mutedUntil[name] = untilTs
+if name == me.Name and writefile then
+pcall(writefile, MUTE_FILE, tostring(untilTs))
+end
+if notifyChat and Nova.addMessage then
+local r = reason or "السبام"
+Nova.addMessage("Bot", "تم كتم " .. tostring(name) .. " لمدة 30 دقيقة بسبب " .. r .. ".")
+end
+end
+local function cleanAndValidateBot(rawText)
+if type(rawText) ~= "string" then return nil, "رسالة غير صالحة" end
+-- إزالة محارف التحكم والمحارف المخفية اللي تستخدمها البوتات
+local cleaned = rawText:gsub("[%z-\8	
+-W]", "")
+cleaned = cleaned:gsub("
+8[9-c]", "") -- zero-width chars
+cleaned = cleaned:gsub("^%s+", ""):gsub("%s+$", "")
+if cleaned == "" then return nil, "فارغة" end
+-- منع الرسائل الطويلة جداً (إغراق)
+if #cleaned > MAX_MSG_LEN then
+return nil, "الرسالة طويلة جداً (حماية ضد الإغراق)"
+end
+-- منع إغراق الأسطر الجديدة
+local _, nlCount = cleaned:gsub("
+", "
+")
+if nlCount > MAX_NEWLINES then
+return nil, "كثرة الأسطر (حماية ضد البوتات)"
+end
+return cleaned, nil
+end
+local function isLinkSpam(text)
+local low = text:lower()
+if low:find("discord%.gg/") or low:find("t%.me/") or low:find("https?://") then
+return true
+end
+return false
+end
+-- يرجع: allowed (bool), blockReason (string|nil), didMute (bool)
+local function checkSpamAndBot(name, text, isLocal)
+if ADMINS[name] or name == "Bot" then return true, nil, false end
+local isM, rem = isPlayerMuted(name)
+if isM then
+if rem > 0 then
+return false, "مكتوم بسبب السبام. المتبقي: " .. formatRemaining(rem), false
+end
+return false, "انت بلعت ميوت.", false
+end
+local now = os.clock()
+local st = msgHistory[name]
+if not st then
+st = {times = {}, lastText = "", repeatCount = 0, lastAt = 0}
+msgHistory[name] = st
+end
+-- فحص سرعة بوت خارقة
+local diff = now - (st.lastAt or 0)
+if st.lastAt > 0 and diff < BOT_BURST_INTERVAL then
+applySpamMute(name, "إرسال سريع يشبه البوتات", true)
+return false, "تم كتمك 30 دقيقة بسبب الإرسال السريع (حماية ضد البوتات).", true
+end
+-- فاصل بسيط للرسائل المتتالية (تحذير بدون كتم فوري)
+if isLocal and st.lastAt > 0 and diff < MIN_MSG_INTERVAL then
+return false, "تمهّل شوية قبل لا تدز رسالة ثانية.", false
+end
+-- فحص الروابط المزعجة
+if isLinkSpam(text) then
+return false, "الروابط ممنوعة بالشات (حماية ضد البوتات والسبام).", false
+end
+-- فحص التكرار المتطابق
+local norm = text:lower():gsub("%s+", " ")
+if norm == st.lastText then
+st.repeatCount = st.repeatCount + 1
+else
+st.lastText = norm
+st.repeatCount = 1
+end
+if st.repeatCount >= SPAM_REPEAT_MAX then
+applySpamMute(name, "تكرار نفس الرسالة (سبام)", true)
+return false, "تم كتمك 30 دقيقة بسبب تكرار الرسالة (سبام).", true
+end
+-- فحص عدد الرسائل خلال النافذة الزمنية
+local kept = {}
+for _, t in ipairs(st.times) do
+if (now - t) <= SPAM_WINDOW then
+table.insert(kept, t)
+end
+end
+table.insert(kept, now)
+st.times = kept
+st.lastAt = now
+if #st.times > SPAM_MAX_MSGS then
+applySpamMute(name, "السبام", true)
+return false, "تم كتمك 30 دقيقة بسبب السبام.", true
+end
+return true, nil, false
+end
 local rgb, off = Color3.fromRGB, UDim2.fromOffset
 local white = rgb(255, 255, 255)
-
 local function new(class, props, parent)
-	local o = Instance.new(class)
-	for k, v in pairs(props) do o[k] = v end
-	o.Parent = parent
-	return o
+local o = Instance.new(class)
+for k, v in pairs(props) do o[k] = v end
+o.Parent = parent
+return o
 end
 local function round(o, r) new("UICorner", {CornerRadius = UDim.new(0, r)}, o) end
 local function stroke(o, t, tr) new("UIStroke", {Color = white, Thickness = t, Transparency = tr or 0, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, o) end
 local function box(parent, x, y, w, h, color, tr)
-	return new("Frame", {Position = off(x, y), Size = off(w, h), BackgroundColor3 = color or white, BackgroundTransparency = tr or 0, BorderSizePixel = 0}, parent)
+return new("Frame", {Position = off(x, y), Size = off(w, h), BackgroundColor3 = color or white, BackgroundTransparency = tr or 0, BorderSizePixel = 0}, parent)
 end
 local function label(parent, x, y, w, h, text, size)
-	return new("TextLabel", {Position = off(x, y), Size = off(w, h), BackgroundTransparency = 1, Text = text, TextColor3 = white, TextSize = size, Font = Enum.Font.GothamBold, TextWrapped = true}, parent)
+return new("TextLabel", {Position = off(x, y), Size = off(w, h), BackgroundTransparency = 1, Text = text, TextColor3 = white, TextSize = size, Font = Enum.Font.GothamBold, TextWrapped = true}, parent)
 end
 local function button(parent, x, y, w, h)
-	return new("TextButton", {Position = off(x, y), Size = off(w, h), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, ZIndex = 5}, parent)
+return new("TextButton", {Position = off(x, y), Size = off(w, h), BackgroundTransparency = 1, Text = "", AutoButtonColor = false, ZIndex = 5}, parent)
 end
 local function line(parent, x1, y1, x2, y2, t)
-	local f = box(parent, 0, 0, math.sqrt((x2-x1)^2 + (y2-y1)^2), t or 2)
-	f.AnchorPoint = Vector2.new(0.5, 0.5)
-	f.Position = off((x1+x2)/2, (y1+y2)/2)
-	f.Rotation = math.deg(math.atan2(y2-y1, x2-x1))
+local f = box(parent, 0, 0, math.sqrt((x2-x1)^2 + (y2-y1)^2), t or 2)
+f.AnchorPoint = Vector2.new(0.5, 0.5)
+f.Position = off((x1+x2)/2, (y1+y2)/2)
+f.Rotation = math.deg(math.atan2(y2-y1, x2-x1))
 end
-
 local gui = new("ScreenGui", {Name = "ChatNova", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 50, ZIndexBehavior = Enum.ZIndexBehavior.Sibling}, nil)
 local _pgChat = me:FindFirstChildOfClass("PlayerGui") or me:WaitForChild("PlayerGui", 10)
 if _pgChat then
-	gui.Parent = _pgChat
+gui.Parent = _pgChat
 else
-	local _okH, _h = pcall(function() return gethui and gethui() end)
-	gui.Parent = (_okH and _h) or game:GetService("CoreGui")
+local _okH, _h = pcall(function() return gethui and gethui() end)
+gui.Parent = (_okH and _h) or game:GetService("CoreGui")
 end
-
 -- النافذة
 local main = box(gui, 8, 64, 440, 306, white, 1)
 local camera = workspace.CurrentCamera
 local function fit(w, h)
-	local v = camera.ViewportSize
-	return math.min((v.X - 16) / w, (v.Y - 90) / h)
+local v = camera.ViewportSize
+return math.min((v.X - 16) / w, (v.Y - 90) / h)
 end
 local mainScale = new("UIScale", {}, main)
 local wanted = tonumber((select(2, pcall(readfile, "chatnova_size.txt")))) or 1
 local function resize()
-	mainScale.Scale = math.clamp(wanted, math.min(0.4, fit(440, 326)), fit(440, 326))
+mainScale.Scale = math.clamp(wanted, math.min(0.4, fit(440, 326)), fit(440, 326))
 end
 resize()
 local sizeConn = camera:GetPropertyChangedSignal("ViewportSize"):Connect(resize)
-
 local body = box(main, 0, 0, 440, 306, rgb(28, 29, 32), 0.3)
 round(body, 12)
 local holder = new("CanvasGroup", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1}, body)
@@ -77,87 +220,83 @@ round(head, 12)
 box(main, 0, 28, 440, 12, rgb(28, 29, 32), 0.05)
 box(main, 0, 38, 440, 4)
 label(head, 0, 0, 440, 40, "Chat", 14)
-
 -- الرسائل
 local list = new("ScrollingFrame", {Position = off(12, 48), Size = off(380, 198), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y}, main)
 new("UIListLayout", {Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder}, list)
-
 local function esc(s)
-	return (tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+return (tostring(s):gsub("&", "&"):gsub("<", "<"):gsub(">", ">"))
 end
 local hex = Color3.fromHex
 local PALETTE = {}
 for _, c in ipairs({
-	{"ff2d2d"}, {"ff8c00"}, {"ffe600"}, {"22ff55"}, {"00d5ff"}, {"2f6bff"}, {"a83cff"}, {"ff2fb0"}, {"ffffff"},
-	{"ff3030", "ffff40", "40ff60", "40ffff", "2020ff", "ff30ff"}, {"101010", "ffffff"}, {"ff3020", "100000"},
-	{"ffd93d", "ffffff"}, {"ee3124", "fbe870"}, {"74d0ff", "2f6bff", "ffffff"}, {"7ff050", "e83cf0", "70fff0"},
-	{"ee7edc", "ff8c00", "9c5cff"}, {"ffffff", "6cc8fc"}, {"80e880", "102010"}, {"9c5cff", "fccb45"},
+{"ff2d2d"}, {"ff8c00"}, {"ffe600"}, {"22ff55"}, {"00d5ff"}, {"2f6bff"}, {"a83cff"}, {"ff2fb0"}, {"ffffff"},
+{"ff3030", "ffff40", "40ff60", "40ffff", "2020ff", "ff30ff"}, {"101010", "ffffff"}, {"ff3020", "100000"},
+{"ffd93d", "ffffff"}, {"ee3124", "fbe870"}, {"74d0ff", "2f6bff", "ffffff"}, {"7ff050", "e83cf0", "70fff0"},
+{"ee7edc", "ff8c00", "9c5cff"}, {"ffffff", "6cc8fc"}, {"80e880", "102010"}, {"9c5cff", "fccb45"},
 }) do table.insert(PALETTE, c) end
 local moving = {}
 local function paint(obj, index)
-	local c = PALETTE[index] or PALETTE[9]
-	local old = obj:FindFirstChildOfClass("UIGradient")
-	if old then old:Destroy() end
-	if #c == 1 then
-		return new("UIGradient", {Color = ColorSequence.new(hex(c[1]))}, obj)
-	end
-	local keys = {}
-	for i, h in ipairs(c) do keys[i] = ColorSequenceKeypoint.new((i-1)/(#c-1), hex(h)) end
-	local g = new("UIGradient", {Color = ColorSequence.new(keys), Rotation = 20}, obj)
-	moving[g] = true
+local c = PALETTE[index] or PALETTE[9]
+local old = obj:FindFirstChildOfClass("UIGradient")
+if old then old:Destroy() end
+if #c == 1 then
+return new("UIGradient", {Color = ColorSequence.new(hex(c[1]))}, obj)
+end
+local keys = {}
+for i, h in ipairs(c) do keys[i] = ColorSequenceKeypoint.new((i-1)/(#c-1), hex(h)) end
+local g = new("UIGradient", {Color = ColorSequence.new(keys), Rotation = 20}, obj)
+moving[g] = true
 end
 task.spawn(function()
-	while alive do
-		local x = math.sin(os.clock() * 2) * 0.4
-		for g in pairs(moving) do
-			if g.Parent then g.Offset = Vector2.new(x, 0) else moving[g] = nil end
-		end
-		task.wait(1/30)
-	end
+while alive do
+local x = math.sin(os.clock() * 2) * 0.4
+for g in pairs(moving) do
+if g.Parent then g.Offset = Vector2.new(x, 0) else moving[g] = nil end
+end
+task.wait(1/30)
+end
 end)
 local myName = 5
-
 local count = 0
 function Nova.addMessage(name, text, style)
-	if not alive or banned[name] then return end
-	style = style or {}
-	count += 1
-	local rows = {}
-	for _, c in ipairs(list:GetChildren()) do
-		if c:IsA("Frame") then table.insert(rows, c) end
-	end
-	table.sort(rows, function(a, b) return a.LayoutOrder < b.LayoutOrder end)
-	for i = 1, #rows - 49 do rows[i]:Destroy() end
-	local isBot = name == "Bot"
-	local row = box(list, 0, 0, 0, 0, white, 1)
-	row.Size, row.AutomaticSize, row.LayoutOrder = UDim2.new(1, -6, 0, 0), Enum.AutomaticSize.Y, count
-	local x = 0
-	if not isBot then
-		x = 34
-		local av = new("ImageLabel", {Size = off(28, 28), BackgroundColor3 = white, BorderSizePixel = 0}, row)
-		round(av, 14)
-		task.spawn(function()
-			local ok, id = pcall(function() return style.userId or Players:GetUserIdFromNameAsync(name) end)
-			if ok then av.Image = "rbxthumb://type=AvatarHeadShot&id=" .. id .. "&w=150&h=150" end
-		end)
-	end
-	local shown = name .. ":"
-	local nw = game:GetService("TextService"):GetTextSize(shown, 18, Enum.Font.GothamBold, Vector2.new(1000, 40)).X + 6
-	local n = label(row, x, 0, nw, isBot and 22 or 28, shown, 18)
-	n.TextWrapped, n.TextXAlignment = false, Enum.TextXAlignment.Left
-	if isBot then n.TextColor3 = hex("ff3b3b") else paint(n, ADMINS[name] and style.nameColor or 9) end
-	x += nw
-	local l = label(row, x, 0, 0, 0, "", 18)
-	l.Size, l.AutomaticSize = UDim2.new(1, -x, 0, isBot and 0 or 28), Enum.AutomaticSize.Y
-	l.RichText, l.TextXAlignment, l.TextStrokeTransparency = true, Enum.TextXAlignment.Left, 0.6
-	local body_ = esc(text)
-	if style.emoji and style.emoji ~= "" then body_ = style.emoji .. " " .. body_ .. " " .. style.emoji end
-	local c = ADMINS[name] and tostring(style.color or "#ffffff") or "#ffffff"
-	if not c:match("^#%x%x%x%x%x%x$") then c = "#ffffff" end
-	l.Text = '<font color="' .. c .. '">' .. body_ .. '</font>'
-	task.defer(function() list.CanvasPosition = Vector2.new(0, list.AbsoluteCanvasSize.Y) end)
+if not alive or banned[name] then return end
+style = style or {}
+count += 1
+local rows = {}
+for , c in ipairs(list:GetChildren()) do
+if c:IsA("Frame") then table.insert(rows, c) end
 end
-
+table.sort(rows, function(a, b) return a.LayoutOrder < b.LayoutOrder end)
+for i = 1, #rows - 49 do rows[i]:Destroy() end
+local isBot = name == "Bot"
+local row = box(list, 0, 0, 0, 0, white, 1)
+row.Size, row.AutomaticSize, row.LayoutOrder = UDim2.new(1, -6, 0, 0), Enum.AutomaticSize.Y, count
+local x = 0
+if not isBot then
+x = 34
+local av = new("ImageLabel", {Size = off(28, 28), BackgroundColor3 = white, BorderSizePixel = 0}, row)
+round(av, 14)
+task.spawn(function()
+local ok, id = pcall(function() return style.userId or Players:GetUserIdFromNameAsync(name) end)
+if ok then av.Image = "rbxthumb://type=AvatarHeadShot&id=" .. id .. "&w=150&h=150" end
+end)
+end
+local shown = name .. ":"
+local nw = game:GetService("TextService"):GetTextSize(shown, 18, Enum.Font.GothamBold, Vector2.new(1000, 40)).X + 6
+local n = label(row, x, 0, nw, isBot and 22 or 28, shown, 18)
+n.TextWrapped, n.TextXAlignment = false, Enum.TextXAlignment.Left
+if isBot then n.TextColor3 = hex("ff3b3b") else paint(n, ADMINS[name] and style.nameColor or 9) end
+x += nw
+local l = label(row, x, 0, 0, 0, "", 18)
+l.Size, l.AutomaticSize = UDim2.new(1, -x, 0, isBot and 0 or 28), Enum.AutomaticSize.Y
+l.RichText, l.TextXAlignment, l.TextStrokeTransparency = true, Enum.TextXAlignment.Left, 0.6
+local body = esc(text)
+if style.emoji and style.emoji ~= "" then body_ = style.emoji .. " " .. body_ .. " " .. style.emoji end
+local c = ADMINS[name] and tostring(style.color or "#ffffff") or "#ffffff"
+if not c:match("^#%x%x%x%x%x%x$") then c = "#ffffff" end
+l.Text = '<font color="' .. c .. '">' .. body_ .. '</font>'
+task.defer(function() list.CanvasPosition = Vector2.new(0, list.AbsoluteCanvasSize.Y) end)
+end
 -- مربع الكتابة
 local bar = box(main, 9, 253, 422, 43, rgb(20, 20, 24), 0.6)
 round(bar, 22)
@@ -169,7 +308,6 @@ line(send, 24, 7, 18, 25, 1.5)
 line(send, 18, 25, 14, 18, 1.5)
 line(send, 14, 18, 7, 14, 1.5)
 line(send, 14, 18, 24, 7, 1.5)
-
 -- القوائم (المتصلين + الخلفية)
 local panel = box(main, 190, 50, 200, 190, rgb(20, 20, 24), 0.05)
 panel.Visible, panel.ZIndex = false, 10
@@ -180,143 +318,136 @@ content.TextYAlignment = Enum.TextYAlignment.Top
 local idBox = new("TextBox", {Position = off(10, 34), Size = off(180, 32), BackgroundColor3 = rgb(50, 51, 56), Text = "", PlaceholderText = "ID الصورة أو رابط", TextColor3 = white, TextSize = 12, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextTruncate = Enum.TextTruncate.AtEnd}, panel)
 round(idBox, 8)
 local function textButton(y, text)
-	local b = button(panel, 10, y, 180, 32)
-	b.BackgroundTransparency, b.BackgroundColor3 = 0, rgb(50, 51, 56)
-	b.Text, b.TextColor3, b.TextSize, b.Font = text, white, 13, Enum.Font.GothamBold
-	round(b, 8)
-	return b
+local b = button(panel, 10, y, 180, 32)
+b.BackgroundTransparency, b.BackgroundColor3 = 0, rgb(50, 51, 56)
+b.Text, b.TextColor3, b.TextSize, b.Font = text, white, 13, Enum.Font.GothamBold
+round(b, 8)
+return b
 end
 local apply = textButton(110, "حط صورتي")
 local reset = textButton(148, "أسود شفاف")
 -- صور طبيعة من Wikimedia Commons
 local FILE = "https://commons.wikimedia.org/wiki/Special:FilePath/"
 local presets = {
-	FILE .. "Moraine_Lake_17092005.jpg?width=960",
-	FILE .. "Sun_over_Lake_Hawea,_New_Zealand.jpg?width=960",
-	FILE .. "Mount_Shasta,_Lake_Siskiyou,_SW_view.jpg?width=960",
+FILE .. "Moraine_Lake_17092005.jpg?width=960",
+FILE .. "Sun_over_Lake_Hawea,_New_Zealand.jpg?width=960",
+FILE .. "Mount_Shasta,_Lake_Siskiyou,_SW_view.jpg?width=960",
 }
 local function loadPreset(i)
-	local ok, image = pcall(function()
-		local path = "chatnova_nature" .. i .. ".jpg"
-		if not (isfile and isfile(path)) then writefile(path, game:HttpGet(presets[i])) end
-		return (getcustomasset or getsynasset)(path)
-	end)
-	return ok and image or nil
+local ok, image = pcall(function()
+local path = "chatnova_nature" .. i .. ".jpg"
+if not (isfile and isfile(path)) then writefile(path, game:HttpGet(presets[i])) end
+return (getcustomasset or getsynasset)(path)
+end)
+return ok and image or nil
 end
 local function setPreset(i)
-	local image = presets[i] and loadPreset(i)
-	if not image then return false end
-	bg.Image, bg.Visible = image, true
-	return true
+local image = presets[i] and loadPreset(i)
+if not image then return false end
+bg.Image, bg.Visible = image, true
+return true
 end
 local function clearPreset() end
 local presetButtons = {}
 for i = 1, #presets do
-	local b = new("ImageButton", {Position = off(10 + (i-1)*62, 72), Size = off(56, 30), BackgroundColor3 = rgb(50, 51, 56), ScaleType = Enum.ScaleType.Crop, ZIndex = 5}, panel)
-	round(b, 8)
-	task.spawn(function() b.Image = loadPreset(i) or "" end)
-	b.Activated:Connect(function()
-		if setPreset(i) then
-			pcall(writefile, "chatnova_bg.txt", "preset" .. i)
-		else
-			Nova.addMessage("Bot", "ما كدرت أحمل الصورة.")
-		end
-	end)
-	presetButtons[i] = b
+local b = new("ImageButton", {Position = off(10 + (i-1)*62, 72), Size = off(56, 30), BackgroundColor3 = rgb(50, 51, 56), ScaleType = Enum.ScaleType.Crop, ZIndex = 5}, panel)
+round(b, 8)
+task.spawn(function() b.Image = loadPreset(i) or "" end)
+b.Activated:Connect(function()
+if setPreset(i) then
+pcall(writefile, "chatnova_bg.txt", "preset" .. i)
+else
+Nova.addMessage("Bot", "ما كدرت أحمل الصورة.")
 end
-
+end)
+presetButtons[i] = b
+end
 local sizeButtons = {}
 for i, v in ipairs({{"صغير", 0.8}, {"متوسط", 1}, {"كبير", 1.25}}) do
-	local b = button(panel, 8 + (i-1)*60, 116, 56, 28)
-	b.BackgroundTransparency, b.BackgroundColor3 = 0, rgb(50, 51, 56)
-	b.Text, b.TextColor3, b.TextSize, b.Font = v[1], white, 12, Enum.Font.GothamBold
-	round(b, 7)
-	b.Activated:Connect(function()
-		local max = fit(440, 326)
-		local base = math.min(1, max * 0.85) -- حسب شاشة الجهاز
-		wanted = math.min(base * v[2], max)
-		resize()
-		pcall(writefile, "chatnova_size.txt", tostring(wanted))
-	end)
-	sizeButtons[i] = b
+local b = button(panel, 8 + (i-1)*60, 116, 56, 28)
+b.BackgroundTransparency, b.BackgroundColor3 = 0, rgb(50, 51, 56)
+b.Text, b.TextColor3, b.TextSize, b.Font = v[1], white, 12, Enum.Font.GothamBold
+round(b, 7)
+b.Activated:Connect(function()
+local max = fit(440, 326)
+local base = math.min(1, max * 0.85) -- حسب شاشة الجهاز
+wanted = math.min(base * v[2], max)
+resize()
+pcall(writefile, "chatnova_size.txt", tostring(wanted))
+end)
+sizeButtons[i] = b
 end
-
 local moveImage = isfile and isfile("chatnova_move.txt") or false
 local moveB = textButton(186, "تحريك الصورة")
 local function styleMove()
-	moveB.BackgroundColor3 = moveImage and rgb(40, 160, 90) or rgb(50, 51, 56)
+moveB.BackgroundColor3 = moveImage and rgb(40, 160, 90) or rgb(50, 51, 56)
 end
 styleMove()
 moveB.Activated:Connect(function()
-	moveImage = not moveImage
-	styleMove()
-	if moveImage then pcall(writefile, "chatnova_move.txt", "1")
-	else pcall(delfile, "chatnova_move.txt") end
+moveImage = not moveImage
+styleMove()
+if moveImage then pcall(writefile, "chatnova_move.txt", "1")
+else pcall(delfile, "chatnova_move.txt") end
 end)
 task.spawn(function()
-	while alive do
-		if moveImage then
-			local t = os.clock()
-			bg.Size = UDim2.fromScale(1.25, 1.25)
-			bg.Position = UDim2.fromScale(0.5 + math.sin(t * 0.35) * 0.11, 0.5 + math.cos(t * 0.27) * 0.11)
-		else
-			bg.Size, bg.Position = UDim2.fromScale(1, 1), UDim2.fromScale(0.5, 0.5)
-		end
-		task.wait(1/30)
-	end
+while alive do
+if moveImage then
+local t = os.clock()
+bg.Size = UDim2.fromScale(1.25, 1.25)
+bg.Position = UDim2.fromScale(0.5 + math.sin(t * 0.35) * 0.11, 0.5 + math.cos(t * 0.27) * 0.11)
+else
+bg.Size, bg.Position = UDim2.fromScale(1, 1), UDim2.fromScale(0.5, 0.5)
+end
+task.wait(1/30)
+end
 end)
-
 local mode
 local function refresh()
-	panel.Size = mode == "users" and off(192, 154) or off(200, 228)
-	panel.Position = off(mode == "users" and 198 or 190, 50)
-	title.Size = off(panel.Size.X.Offset, 24)
-	content.Size = off(panel.Size.X.Offset - 20, 80)
-	moveB.Visible = mode == "bg"
-	for _, b in ipairs(presetButtons) do b.Visible = mode == "bg" end
-	for _, b in ipairs(sizeButtons) do b.Visible = mode == "users" end
-	title.Text = mode == "users" and ("المتصلين: " .. #users) or "الخلفية"
-	content.Visible = mode == "users"
-	content.Text = table.concat(users, "\n")
-	idBox.Visible, apply.Visible, reset.Visible = mode == "bg", mode == "bg", mode == "bg"
+panel.Size = mode == "users" and off(192, 154) or off(200, 228)
+panel.Position = off(mode == "users" and 198 or 190, 50)
+title.Size = off(panel.Size.X.Offset, 24)
+content.Size = off(panel.Size.X.Offset - 20, 80)
+moveB.Visible = mode == "bg"
+for _, b in ipairs(presetButtons) do b.Visible = mode == "bg" end
+for _, b in ipairs(sizeButtons) do b.Visible = mode == "users" end
+title.Text = mode == "users" and ("المتصلين: " .. #users) or "الخلفية"
+content.Visible = mode == "users"
+content.Text = table.concat(users, "\n")
+idBox.Visible, apply.Visible, reset.Visible = mode == "bg", mode == "bg", mode == "bg"
 end
 local function toggle(m)
-	if panel.Visible and mode == m then panel.Visible = false return end
-	mode, panel.Visible = m, true
-	refresh()
+if panel.Visible and mode == m then panel.Visible = false return end
+mode, panel.Visible = m, true
+refresh()
 end
-
 local gear = button(main, 399, 51, 28, 28) -- ترس
 for i = 0, 7 do
-	local a = math.rad(i * 45)
-	line(gear, 14 + math.cos(a)*8, 14 + math.sin(a)*8, 14 + math.cos(a)*11, 14 + math.sin(a)*11, 4)
+local a = math.rad(i * 45)
+line(gear, 14 + math.cos(a)*8, 14 + math.sin(a)*8, 14 + math.cos(a)*11, 14 + math.sin(a)*11, 4)
 end
 local ring = box(gear, 6, 6, 16, 16, white, 1); round(ring, 8); stroke(ring, 2)
 local dot = box(gear, 11, 11, 6, 6, white, 1); round(dot, 3); stroke(dot, 1.5)
-
 local pic = button(main, 399, 89, 28, 28) -- صورة
 local frame = box(pic, 4, 4, 20, 20, white, 1); round(frame, 5); stroke(frame, 2)
 local sun = box(pic, 8, 8, 5, 5, white, 1); round(sun, 3); stroke(sun, 1.5)
 line(pic, 5, 22, 14, 15)
 line(pic, 14, 15, 23, 21)
-
 local function setBackground(value)
-	value = (value or ""):match("^%s*(.-)%s*$")
-	local ok, image = pcall(function()
-		if value:match("^%d+$") then
-			return "rbxthumb://type=Asset&id=" .. value .. "&w=420&h=420"
-		elseif value:match("^https?://") then
-			writefile("chatnova_bg.png", game:HttpGet(value))
-			return (getcustomasset or getsynasset)("chatnova_bg.png")
-		end
-		return ""
-	end)
-	if not ok or image == "" then return false end
-	clearPreset()
-	bg.Image, bg.Visible = image, true
-	return true
+value = (value or ""):match("^%s*(.-)%s*￼
+￼
+if value:match("^%d+") then
+return "rbxthumb://type=Asset&id=" .. value .. "&w=420&h=420"
+elseif value:match("^https?://") then
+writefile("chatnova_bg.png", game:HttpGet(value))
+return (getcustomasset or getsynasset)("chatnova_bg.png")
 end
-
+return ""
+end)
+if not ok or image == "" then return false end
+clearPreset()
+bg.Image, bg.Visible = image, true
+return true
+end
 -- إشعار التفعيل
 local TweenService = game:GetService("TweenService")
 local note = box(gui, 0, 0, 320, 94, rgb(25, 27, 31), 0.04)
@@ -330,435 +461,466 @@ label(note, 10, 36, 300, 28, "CHAT NOVA", 22)
 local by = label(note, 10, 66, 300, 18, "تم التفعيل بنجاح ✓", 13)
 by.TextColor3 = rgb(80, 220, 120)
 local function slide(x, style, dir)
-	TweenService:Create(note, TweenInfo.new(0.5, style, dir), {Position = UDim2.new(1, x, 1, -64)}):Play()
+TweenService:Create(note, TweenInfo.new(0.5, style, dir), {Position = UDim2.new(1, x, 1, -64)}):Play()
 end
 slide(-10, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
 task.delay(5, function()
-	if not note.Parent then return end
-	slide(340, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
-	task.wait(0.6)
-	note:Destroy()
+if not note.Parent then return end
+slide(340, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+task.wait(0.6)
+note:Destroy()
 end)
-
 -- دوال للسيرفر
 function Nova.userJoined(name)
-	if not table.find(users, name) then table.insert(users, name) end
-	Nova.addMessage("Bot", name .. " دخل الشات.")
-	refresh()
+if not table.find(users, name) then table.insert(users, name) end
+Nova.addMessage("Bot", name .. " دخل الشات.")
+refresh()
 end
 function Nova.userLeft(name)
-	local i = table.find(users, name)
-	if i then table.remove(users, i) end
-	Nova.addMessage("Bot", name .. " طلع من الشات.")
-	refresh()
+local i = table.find(users, name)
+if i then table.remove(users, i) end
+Nova.addMessage("Bot", name .. " طلع من الشات.")
+refresh()
 end
-
 local function submit()
-	local text = input.Text:match("^%s*(.-)%s*$")
-	input.Text = ""
-	if text == "" or banned[me.Name] then return end
-	if muted[me.Name] and text:sub(1, 1) ~= "/" then
-		Nova.addMessage("Bot", "انت بلعت ميوت.")
-		return
-	end
-	if text == "/help" then
-		Nova.addMessage("Bot", "/help الأوامر - /online المتصلين - /clear مسح الشات")
-	elseif text == "/online" then
-		Nova.addMessage("Bot", table.concat(users, "، "))
-	elseif text == "/clear" then
-		for _, c in ipairs(list:GetChildren()) do
-			if c:IsA("Frame") then c:Destroy() end
-		end
-	else
-		if flipped[me.Name] then
-			local r = ""
-			for _, c in utf8.codes(text) do r = utf8.char(c) .. r end
-			text = r
-		end
-		local style = {color = myColor, emoji = myEmoji, nameColor = myName, userId = me.UserId}
-		Nova.addMessage(me.Name, text, style)
-		if Nova.OnSend then task.spawn(Nova.OnSend, text, style) end
-	end
+local text = input.Text:match("^%s*(.-)%s*$")
+input.Text = ""
+if text == "" or banned[me.Name] then return end
+local isCmd = (text:sub(1, 1) == "/")
+if not isCmd then
+local isM, rem = isPlayerMuted(me.Name)
+if isM then
+if rem > 0 then
+Nova.addMessage("Bot", "أنت مكتوم بسبب السبام. المتبقي: " .. formatRemaining(rem) .. ".")
+else
+Nova.addMessage("Bot", "انت بلعت ميوت.")
 end
-
+return
+end
+end
+if text == "/help" then
+Nova.addMessage("Bot", "/help الأوامر - /online المتصلين - /clear مسح الشات - /shield حالة الحماية")
+elseif text == "/shield" then
+Nova.addMessage("Bot", "الحماية مفعّلة: ضد البوتات + ضد السبام (كتم تلقائي 30 دقيقة).")
+elseif text == "/online" then
+Nova.addMessage("Bot", table.concat(users, "، "))
+elseif text == "/clear" then
+for _, c in ipairs(list:GetChildren()) do
+if c:IsA("Frame") then c:Destroy() end
+end
+else
+local cleaned, badReason = cleanAndValidateBot(text)
+if not cleaned then
+if badReason ~= "فارغة" then
+Nova.addMessage("Bot", badReason)
+end
+return
+end
+local allowed, reason, didMute = checkSpamAndBot(me.Name, cleaned, true)
+if not allowed then
+if not didMute and reason then
+Nova.addMessage("Bot", reason)
+end
+return
+end
+text = cleaned
+if flipped[me.Name] then
+local r = ""
+for _, c in utf8.codes(text) do r = utf8.char(c) .. r end
+text = r
+end
+local style = {color = myColor, emoji = myEmoji, nameColor = myName, userId = me.UserId}
+Nova.addMessage(me.Name, text, style)
+if Nova.OnSend then task.spawn(Nova.OnSend, text, style) end
+end
+end
 input.FocusLost:Connect(function(enter) if enter then submit() end end)
 send.Activated:Connect(submit)
 gear.Activated:Connect(function() toggle("users") end)
 pic.Activated:Connect(function() toggle("bg") end)
 apply.Activated:Connect(function()
-	if setBackground(idBox.Text) then
-		pcall(writefile, "chatnova_bg.txt", idBox.Text)
-		panel.Visible = false
-	else
-		Nova.addMessage("Bot", "ما كدرت أحمل الصورة.")
-	end
+if setBackground(idBox.Text) then
+pcall(writefile, "chatnova_bg.txt", idBox.Text)
+panel.Visible = false
+else
+Nova.addMessage("Bot", "ما كدرت أحمل الصورة.")
+end
 end)
 reset.Activated:Connect(function()
-	clearPreset()
-	bg.Visible, panel.Visible = false, false
-	pcall(writefile, "chatnova_bg.txt", "")
+clearPreset()
+bg.Visible, panel.Visible = false, false
+pcall(writefile, "chatnova_bg.txt", "")
 end)
-
 -- نخفي شات روبلوكس ونستعمل زره الأصلي
 for _, n in ipairs({"ChatWindowConfiguration", "ChatInputBarConfiguration"}) do
-	pcall(function()
-		local c = TextChatService:FindFirstChildOfClass(n)
-		saved[c] = c.Enabled
-		c.Enabled = false
-	end)
+pcall(function()
+local c = TextChatService:FindFirstChildOfClass(n)
+saved[c] = c.Enabled
+c.Enabled = false
+end)
 end
 task.spawn(function()
-	while alive do
-		local ok, active = pcall(StarterGui.GetCore, StarterGui, "ChatActive")
-		if ok then main.Visible = active and not banned[me.Name] end
-		task.wait(0.1)
-	end
+while alive do
+local ok, active = pcall(StarterGui.GetCore, StarterGui, "ChatActive")
+if ok then main.Visible = active and not banned[me.Name] end
+task.wait(0.1)
+end
 end)
 pcall(StarterGui.SetCore, StarterGui, "ChatActive", true)
-
 function Nova.destroy()
-	alive = false
-	sizeConn:Disconnect()
-	for c, v in pairs(saved) do pcall(function() c.Enabled = v end) end
-	gui:Destroy()
+alive = false
+sizeConn:Disconnect()
+for c, v in pairs(saved) do pcall(function() c.Enabled = v end) end
+gui:Destroy()
 end
-
-Nova.addMessage("Bot", "اكتب /help للأوامر.")
+Nova.addMessage("Bot", "اكتب /help للأوامر. الحماية ضد البوتات والسبام (كتم 30 دقيقة) مفعّلة.")
 Nova.userJoined(me.Name)
 pcall(function()
-	local v = readfile("chatnova_bg.txt")
-	local i = v:match("^preset(%d)$")
-	if i then setPreset(tonumber(i)) else setBackground(v) end
+local v = readfile("chatnova_bg.txt")
+local i = v:match("^preset(%d)$")
+if i then setPreset(tonumber(i)) else setBackground(v) end
 end)
-
 -- الأدمن
 if isfile and isfile("chatnova_banned.txt") then banned[me.Name] = true end
-
 -- action: mute / unmute / flip / ban / unban
 function Nova.applyAdmin(action, target)
-	if ADMINS[target] then return end
-	if action == "mute" then muted[target] = true
-	elseif action == "unmute" then muted[target] = nil
-	elseif action == "flip" then flipped[target] = not flipped[target] or nil
-	elseif action == "ban" or action == "unban" then
-		banned[target] = action == "ban" or nil
-		if target == me.Name then
-			if action == "ban" then pcall(writefile, "chatnova_banned.txt", "1")
-			else pcall(delfile, "chatnova_banned.txt") end
-		end
-	end
+if ADMINS[target] then return end
+if action == "mute" then
+muted[target] = true
+mutedUntil[target] = os.time() + SPAM_MUTE_SECONDS
+if target == me.Name and writefile then pcall(writefile, MUTE_FILE, tostring(mutedUntil[target])) end
+elseif action == "unmute" then
+muted[target] = nil
+mutedUntil[target] = nil
+if msgHistory[target] then
+msgHistory[target].times = {}
+msgHistory[target].repeatCount = 0
 end
-
+if target == me.Name and delfile then pcall(delfile, MUTE_FILE) end
+elseif action == "flip" then flipped[target] = not flipped[target] or nil
+elseif action == "ban" or action == "unban" then
+banned[target] = action == "ban" or nil
+if target == me.Name then
+if action == "ban" then pcall(writefile, "chatnova_banned.txt", "1")
+else pcall(delfile, "chatnova_banned.txt") end
+end
+end
+end
 if isAdmin then
-	local logged = isfile and isfile("chatnova_admin.txt")
-	local gold, dark = rgb(212, 175, 55), rgb(50, 51, 56)
-	local ad = button(gui, 0, 0, 46, 44)
-	ad.Position = UDim2.new(1, -58, 0, 60)
-	ad.BackgroundTransparency, ad.BackgroundColor3 = 0, gold
-	ad.Text, ad.TextColor3, ad.TextSize, ad.Font = "AD", white, 16, Enum.Font.GothamBold
-	round(ad, 12); stroke(ad, 1.5, 0.4)
-
-	local win = box(gui, 0, 0, 260, 280, rgb(24, 24, 28), 0.05)
-	win.AnchorPoint, win.Position, win.Visible = Vector2.new(1, 0), UDim2.new(1, -62, 0, 60), false
-	round(win, 12); stroke(win, 1.5, 0.5)
-	new("UIScale", {Scale = math.min(1, fit(330, 280))}, win)
-
-	local function btn(parent, x, y, w, text)
-		local b = button(parent, x, y, w, 28)
-		b.BackgroundTransparency, b.BackgroundColor3 = 0, dark
-		b.Text, b.TextColor3, b.TextSize, b.Font = text, white, 12, Enum.Font.GothamBold
-		round(b, 7)
-		return b
-	end
-
-	local login = box(win, 0, 0, 260, 280, white, 1)
-	label(login, 0, 50, 260, 30, "كلمة السر", 15)
-	local pass = new("TextBox", {Position = off(30, 95), Size = off(200, 34), BackgroundColor3 = dark, Text = "", TextColor3 = white, TextSize = 14, Font = Enum.Font.Gotham, ClearTextOnFocus = false}, login)
-	round(pass, 8)
-	local enter = btn(login, 30, 140, 200, "دخول")
-
-	local home = box(win, 0, 0, 260, 280, white, 1)
-	local who = label(home, 10, 4, 240, 24, "اختار شخص", 13)
-	local people = new("ScrollingFrame", {Position = off(10, 30), Size = off(240, 110), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new()}, home)
-	new("UIListLayout", {Padding = UDim.new(0, 4)}, people)
-	local selected, showBans
-
-	local function fill()
-		for _, c in ipairs(people:GetChildren()) do
-			if c:IsA("TextButton") then c:Destroy() end
-		end
-		local names = {}
-		if showBans then
-			for n in pairs(banned) do table.insert(names, n) end
-		else
-			for _, n in ipairs(users) do
-				if not ADMINS[n] and not banned[n] then table.insert(names, n) end
-			end
-		end
-		who.Text = showBans and "المحظورين (دوس للفك)" or (selected and "المحدد: " .. selected or "اختار شخص")
-		for _, n in ipairs(names) do
-			local b = btn(people, 0, 0, 234, n .. (muted[n] and " 🔇" or "") .. (flipped[n] and " 🔄" or ""))
-			b.Activated:Connect(function()
-				if showBans then
-					Nova.applyAdmin("unban", n)
-					if Nova.OnAdmin then task.spawn(Nova.OnAdmin, "unban", n) end
-				else
-					selected = n
-				end
-				fill()
-			end)
-		end
-	end
-
-	local actions = {{"mute", "ميوت"}, {"unmute", "فك الميوت"}, {"flip", "قلب الكلام"}, {"ban", "حظر"}}
-	for i, a in ipairs(actions) do
-		local b = btn(home, 10 + ((i-1)%2)*122, 148 + math.floor((i-1)/2)*32, 118, a[2])
-		b.Activated:Connect(function()
-			if not selected then return end
-			Nova.applyAdmin(a[1], selected)
-			if Nova.OnAdmin then task.spawn(Nova.OnAdmin, a[1], selected) end
-			if a[1] == "ban" then selected = nil end
-			fill()
-		end)
-	end
-	local bans = btn(home, 10, 212, 240, "قائمة المحظورين")
-	bans.Activated:Connect(function() showBans, selected = not showBans, nil; fill() end)
-
-	local colors = {"#ffffff", "#ffe600", "#ff2d2d", "#22ff55", "#00d5ff", "#ff2fb0"}
-	local ci = 1
-	local HttpService = game:GetService("HttpService")
-	pcall(function()
-		local d = HttpService:JSONDecode(readfile("chatnova_style.txt"))
-		myName, myEmoji, myColor = d.name, d.emoji, d.color
-	end)
-	local colorB = btn(home, 10, 244, 118, "لون الكتابة")
-	local lookB = btn(home, 132, 244, 118, "الاسم والإيموجي")
-
-	local look = box(win, 0, 0, 260, 280, white, 1)
-	look.Visible = false
-	local pName = label(look, 10, 4, 100, 24, me.Name .. ":", 13)
-	pName.TextXAlignment, pName.TextTruncate = Enum.TextXAlignment.Right, Enum.TextTruncate.AtEnd
-	local pText = label(look, 116, 4, 134, 24, "", 13)
-	pText.TextXAlignment = Enum.TextXAlignment.Left
-	local pickName, pickEmoji = myName, myEmoji
-	local function preview()
-		paint(pName, pickName)
-		pText.Text = pickEmoji .. " هلو " .. pickEmoji
-		pText.TextColor3 = Color3.fromHex(myColor)
-	end
-	for k = 1, #PALETTE do
-		local b = btn(look, 6 + ((k-1)%7)*36, 32 + math.floor((k-1)/7)*32, 32, "")
-		b.BackgroundColor3 = white
-		paint(b, k)
-		b.Activated:Connect(function() pickName = k; preview() end)
-	end
-	local emojis = {"♬", "👑", "🔥", "⭐", "💀", "❤️", "⚡", "😎", "🦂", "🐺", "💎", "🌙", "🎮", "🥷", "✨", "🌹", "☠️"}
-	table.insert(emojis, "X")
-	local custom = new("TextBox", {Position = off(10, 194), Size = off(240, 30), BackgroundColor3 = dark, Text = "", PlaceholderText = "أو الصق إيموجي من عندك", TextColor3 = white, TextSize = 13, Font = Enum.Font.Gotham, ClearTextOnFocus = false}, look)
-	round(custom, 7)
-	for k, e in ipairs(emojis) do
-		local b = btn(look, 6 + ((k-1)%9)*28, 132 + math.floor((k-1)/9)*30, 25, e)
-		b.Activated:Connect(function()
-			pickEmoji = e == "X" and "" or e
-			custom.Text = ""
-			preview()
-		end)
-	end
-	custom.FocusLost:Connect(function()
-		local t = custom.Text:match("^%s*(.-)%s*$")
-		if t ~= "" and (utf8.len(t) or 99) <= 8 then pickEmoji = t; preview() end
-	end)
-	local save = btn(look, 10, 238, 240, "حفظ")
-	save.BackgroundColor3, save.TextColor3 = white, dark
-	save.Activated:Connect(function()
-		myName, myEmoji = pickName, pickEmoji
-		pcall(function()
-			writefile("chatnova_style.txt", HttpService:JSONEncode({name = myName, emoji = myEmoji, color = myColor}))
-		end)
-		look.Visible, home.Visible = false, true
-	end)
-	colorB.TextColor3 = Color3.fromHex(myColor)
-	colorB.Activated:Connect(function()
-		ci = ci % #colors + 1
-		myColor = colors[ci]
-		colorB.TextColor3 = Color3.fromHex(myColor)
-		pcall(function()
-			writefile("chatnova_style.txt", HttpService:JSONEncode({name = myName, emoji = myEmoji, color = myColor}))
-		end)
-	end)
-	lookB.Activated:Connect(function()
-		pickName, pickEmoji = myName, myEmoji
-		preview()
-		home.Visible, look.Visible = false, true
-	end)
-
-	local function view()
-		login.Visible, home.Visible, look.Visible = not logged, logged, false
-		if logged then fill() end
-	end
-	ad.Activated:Connect(function() win.Visible = not win.Visible; view() end)
-	enter.Activated:Connect(function()
-		if pass.Text == PASSWORD then
-			logged = true
-			pcall(writefile, "chatnova_admin.txt", "1")
-			view()
-		else
-			pass.Text, pass.PlaceholderText = "", "غلط"
-		end
-	end)
+local logged = isfile and isfile("chatnova_admin.txt")
+local gold, dark = rgb(212, 175, 55), rgb(50, 51, 56)
+local ad = button(gui, 0, 0, 46, 44)
+ad.Position = UDim2.new(1, -58, 0, 60)
+ad.BackgroundTransparency, ad.BackgroundColor3 = 0, gold
+ad.Text, ad.TextColor3, ad.TextSize, ad.Font = "AD", white, 16, Enum.Font.GothamBold
+round(ad, 12); stroke(ad, 1.5, 0.4)
+local win = box(gui, 0, 0, 260, 280, rgb(24, 24, 28), 0.05)
+win.AnchorPoint, win.Position, win.Visible = Vector2.new(1, 0), UDim2.new(1, -62, 0, 60), false
+round(win, 12); stroke(win, 1.5, 0.5)
+new("UIScale", {Scale = math.min(1, fit(330, 280))}, win)
+local function btn(parent, x, y, w, text)
+local b = button(parent, x, y, w, 28)
+b.BackgroundTransparency, b.BackgroundColor3 = 0, dark
+b.Text, b.TextColor3, b.TextSize, b.Font = text, white, 12, Enum.Font.GothamBold
+round(b, 7)
+return b
 end
-
+local login = box(win, 0, 0, 260, 280, white, 1)
+label(login, 0, 50, 260, 30, "كلمة السر", 15)
+local pass = new("TextBox", {Position = off(30, 95), Size = off(200, 34), BackgroundColor3 = dark, Text = "", TextColor3 = white, TextSize = 14, Font = Enum.Font.Gotham, ClearTextOnFocus = false}, login)
+round(pass, 8)
+local enter = btn(login, 30, 140, 200, "دخول")
+local home = box(win, 0, 0, 260, 280, white, 1)
+local who = label(home, 10, 4, 240, 24, "اختار شخص", 13)
+local people = new("ScrollingFrame", {Position = off(10, 30), Size = off(240, 110), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new()}, home)
+new("UIListLayout", {Padding = UDim.new(0, 4)}, people)
+local selected, showBans
+local function fill()
+for _, c in ipairs(people:GetChildren()) do
+if c:IsA("TextButton") then c:Destroy() end
+end
+local names = {}
+if showBans then
+for n in pairs(banned) do table.insert(names, n) end
+else
+for _, n in ipairs(users) do
+if not ADMINS[n] and not banned[n] then table.insert(names, n) end
+end
+end
+who.Text = showBans and "المحظورين (دوس للفك)" or (selected and "المحدد: " .. selected or "اختار شخص")
+for _, n in ipairs(names) do
+local b = btn(people, 0, 0, 234, n .. (muted[n] and " 🔇" or "") .. (flipped[n] and " 🔄" or ""))
+b.Activated:Connect(function()
+if showBans then
+Nova.applyAdmin("unban", n)
+if Nova.OnAdmin then task.spawn(Nova.OnAdmin, "unban", n) end
+else
+selected = n
+end
+fill()
+end)
+end
+end
+local actions = {{"mute", "ميوت"}, {"unmute", "فك الميوت"}, {"flip", "قلب الكلام"}, {"ban", "حظر"}}
+for i, a in ipairs(actions) do
+local b = btn(home, 10 + ((i-1)%2)*122, 148 + math.floor((i-1)/2)*32, 118, a[2])
+b.Activated:Connect(function()
+if not selected then return end
+Nova.applyAdmin(a[1], selected)
+if Nova.OnAdmin then task.spawn(Nova.OnAdmin, a[1], selected) end
+if a[1] == "ban" then selected = nil end
+fill()
+end)
+end
+local bans = btn(home, 10, 212, 240, "قائمة المحظورين")
+bans.Activated:Connect(function() showBans, selected = not showBans, nil; fill() end)
+local colors = {"#ffffff", "#ffe600", "#ff2d2d", "#22ff55", "#00d5ff", "#ff2fb0"}
+local ci = 1
+local HttpService = game:GetService("HttpService")
+pcall(function()
+local d = HttpService:JSONDecode(readfile("chatnova_style.txt"))
+myName, myEmoji, myColor = d.name, d.emoji, d.color
+end)
+local colorB = btn(home, 10, 244, 118, "لون الكتابة")
+local lookB = btn(home, 132, 244, 118, "الاسم والإيموجي")
+local look = box(win, 0, 0, 260, 280, white, 1)
+look.Visible = false
+local pName = label(look, 10, 4, 100, 24, me.Name .. ":", 13)
+pName.TextXAlignment, pName.TextTruncate = Enum.TextXAlignment.Right, Enum.TextTruncate.AtEnd
+local pText = label(look, 116, 4, 134, 24, "", 13)
+pText.TextXAlignment = Enum.TextXAlignment.Left
+local pickName, pickEmoji = myName, myEmoji
+local function preview()
+paint(pName, pickName)
+pText.Text = pickEmoji .. " هلو " .. pickEmoji
+pText.TextColor3 = Color3.fromHex(myColor)
+end
+for k = 1, #PALETTE do
+local b = btn(look, 6 + ((k-1)%7)*36, 32 + math.floor((k-1)/7)*32, 32, "")
+b.BackgroundColor3 = white
+paint(b, k)
+b.Activated:Connect(function() pickName = k; preview() end)
+end
+local emojis = {"♬", "👑", "🔥", "⭐", "💀", "❤️", "⚡", "😎", "🦂", "🐺", "💎", "🌙", "🎮", "🥷", "✨", "🌹", "☠️"}
+table.insert(emojis, "X")
+local custom = new("TextBox", {Position = off(10, 194), Size = off(240, 30), BackgroundColor3 = dark, Text = "", PlaceholderText = "أو الصق إيموجي من عندك", TextColor3 = white, TextSize = 13, Font = Enum.Font.Gotham, ClearTextOnFocus = false}, look)
+round(custom, 7)
+for k, e in ipairs(emojis) do
+local b = btn(look, 6 + ((k-1)%9)28, 132 + math.floor((k-1)/9)30, 25, e)
+b.Activated:Connect(function()
+pickEmoji = e == "X" and "" or e
+custom.Text = ""
+preview()
+end)
+end
+custom.FocusLost:Connect(function()
+local t = custom.Text:match("^%s(.-)%s$")
+if t ~= "" and (utf8.len(t) or 99) <= 8 then pickEmoji = t; preview() end
+end)
+local save = btn(look, 10, 238, 240, "حفظ")
+save.BackgroundColor3, save.TextColor3 = white, dark
+save.Activated:Connect(function()
+myName, myEmoji = pickName, pickEmoji
+pcall(function()
+writefile("chatnova_style.txt", HttpService:JSONEncode({name = myName, emoji = myEmoji, color = myColor}))
+end)
+look.Visible, home.Visible = false, true
+end)
+colorB.TextColor3 = Color3.fromHex(myColor)
+colorB.Activated:Connect(function()
+ci = ci % #colors + 1
+myColor = colors[ci]
+colorB.TextColor3 = Color3.fromHex(myColor)
+pcall(function()
+writefile("chatnova_style.txt", HttpService:JSONEncode({name = myName, emoji = myEmoji, color = myColor}))
+end)
+end)
+lookB.Activated:Connect(function()
+pickName, pickEmoji = myName, myEmoji
+preview()
+home.Visible, look.Visible = false, true
+end)
+local function view()
+login.Visible, home.Visible, look.Visible = not logged, logged, false
+if logged then fill() end
+end
+ad.Activated:Connect(function() win.Visible = not win.Visible; view() end)
+enter.Activated:Connect(function()
+if pass.Text == PASSWORD then
+logged = true
+pcall(writefile, "chatnova_admin.txt", "1")
+view()
+else
+pass.Text, pass.PlaceholderText = "", "غلط"
+end
+end)
+end
 -- === ربط CHAT NOVA بسيرفر Cloudflare Worker (بدون أي تعديل على الواجهة) ===
 ;(function()
-	local SERVER_BASE = "https://soft-truth-ad3a.hzmvfmnkdt.workers.dev"
-	local HttpService = game:GetService("HttpService")
-	local reqFn = (syn and syn.request) or (http and http.request) or http_request or request
-	local roomId = (game.JobId and game.JobId ~= "") and game.JobId or "default_room"
-	local encRoom = HttpService:UrlEncode(roomId)
-
-	local function httpCall(method, url, bodyTbl)
-		local ok, res = pcall(function()
-			if reqFn then
-				local opts = {
-					Url = url,
-					Method = method,
-					Headers = {["Content-Type"] = "application/json"},
-				}
-				if bodyTbl then opts.Body = HttpService:JSONEncode(bodyTbl) end
-				return reqFn(opts)
-			elseif method == "GET" then
-				return {StatusCode = 200, Body = game:HttpGet(url)}
-			end
-			return nil
-		end)
-		if not ok or not res then return nil end
-		local code = tonumber(res.StatusCode or res.Status) or 0
-		if code < 200 or code >= 300 or not res.Body then return nil end
-		local okJ, decoded = pcall(function() return HttpService:JSONDecode(res.Body) end)
-		if okJ then return decoded end
-		return nil
-	end
-
-	local lastSeq = 0
-	local firstSync = true
-	local seenSeq = {}
-
-	local function sendPayload(tbl)
-		tbl.fromId = tbl.fromId or me.UserId
-		tbl.fromName = tbl.fromName or me.Name
-		tbl.fromDisplay = tbl.fromDisplay or me.DisplayName
-		tbl.jobId = roomId
-		local r = httpCall("POST", SERVER_BASE .. "/send?jobId=" .. encRoom, tbl)
-		if r and r.ok and tonumber(r.seq) then
-			seenSeq[tonumber(r.seq)] = true
-		end
-		return r
-	end
-
-	Nova.OnSend = function(text, style)
-		sendPayload({
-			t = "global",
-			msg = tostring(text),
-			style = style,
-		})
-	end
-
-	Nova.OnAdmin = function(action, target)
-		sendPayload({
-			t = "admin",
-			action = tostring(action),
-			target = tostring(target),
-		})
-	end
-
-	local origDestroy = Nova.destroy
-	Nova.destroy = function()
-		pcall(function() sendPayload({t = "leave"}) end)
-		origDestroy()
-	end
-
-	-- نبضة اتصال أولية + تحديث كل 25 ثانية
-	task.spawn(function()
-		sendPayload({t = "hb"})
-		while alive do
-			task.wait(25)
-			if not alive then break end
-			sendPayload({t = "hb"})
-		end
-	end)
-
-	-- استقبال الرسائل وأوامر الأدمن والمتصلين
-	task.spawn(function()
-		while alive do
-			local pollUrl
-			if firstSync then
-				pollUrl = SERVER_BASE .. "/poll?jobId=" .. encRoom .. "&since=0&history=1"
-			else
-				pollUrl = SERVER_BASE .. "/poll?jobId=" .. encRoom .. "&since=" .. tostring(lastSeq)
-			end
-
-			local d = httpCall("GET", pollUrl, nil)
-			if d and d.ok then
-				local newSeq = tonumber(d.seq) or lastSeq
-				if firstSync then
-					firstSync = false
-					lastSeq = newSeq
-					for _, ev in ipairs(d.events or {}) do
-						local sq = tonumber(ev.seq)
-						if sq then seenSeq[sq] = true end
-					end
-				else
-					for _, ev in ipairs(d.events or {}) do
-						local sq = tonumber(ev.seq)
-						if sq and sq > lastSeq then lastSeq = sq end
-						if not sq or not seenSeq[sq] then
-							if sq then seenSeq[sq] = true end
-							local data = ev.data
-							if type(data) == "table" and data.t ~= "hb" then
-								local isSelf = (tonumber(data.fromId) == me.UserId and data.fromName == me.Name)
-								if data.t == "global" or data.t == "chat" then
-									if not isSelf and data.msg and tostring(data.msg) ~= "" then
-										local sender = (data.fromName == "Web") and (data.fromDisplay or "الموقع") or (data.fromDisplay or data.fromName or "Player")
-										Nova.addMessage(sender, tostring(data.msg), data.style)
-									end
-								elseif data.t == "admin" then
-									if not isSelf and data.action and data.target then
-										Nova.applyAdmin(tostring(data.action), tostring(data.target))
-									end
-								elseif data.t == "leave" then
-									if not isSelf and data.fromName then
-										Nova.userLeft(tostring(data.fromName))
-									end
-								end
-							end
-						end
-					end
-					if newSeq > lastSeq then lastSeq = newSeq end
-				end
-			end
-
-			-- مزامنة قائمة المتصلين
-			local u = httpCall("GET", SERVER_BASE .. "/users?jobId=" .. encRoom, nil)
-			if u and u.ok and type(u.users) == "table" then
-				local activeMap = {}
-				for _, usr in ipairs(u.users) do
-					local uname = tostring(usr.name or "")
-					if uname ~= "" then
-						activeMap[uname] = true
-						if not table.find(users, uname) then
-							Nova.userJoined(uname)
-						end
-					end
-				end
-				for i = #users, 1, -1 do
-					local uname = users[i]
-					if uname ~= me.Name and not activeMap[uname] then
-						Nova.userLeft(uname)
-					end
-				end
-			end
-
-			task.wait(2)
-		end
-	end)
+local SERVER_BASE = "https://soft-truth-ad3a.hzmvfmnkdt.workers.dev"
+local HttpService = game:GetService("HttpService")
+local reqFn = (syn and syn.request) or (http and http.request) or http_request or request
+local roomId = (game.JobId and game.JobId ~= "") and game.JobId or "default_room"
+local encRoom = HttpService:UrlEncode(roomId)
+local function httpCall(method, url, bodyTbl)
+local ok, res = pcall(function()
+if reqFn then
+local opts = {
+Url = url,
+Method = method,
+Headers = {["Content-Type"] = "application/json"},
+}
+if bodyTbl then opts.Body = HttpService:JSONEncode(bodyTbl) end
+return reqFn(opts)
+elseif method == "GET" then
+return {StatusCode = 200, Body = game:HttpGet(url)}
+end
+return nil
+end)
+if not ok or not res then return nil end
+local code = tonumber(res.StatusCode or res.Status) or 0
+if code < 200 or code >= 300 or not res.Body then return nil end
+local okJ, decoded = pcall(function() return HttpService:JSONDecode(res.Body) end)
+if okJ then return decoded end
+return nil
+end
+local lastSeq = 0
+local firstSync = true
+local seenSeq = {}
+local function sendPayload(tbl)
+tbl.fromId = tbl.fromId or me.UserId
+tbl.fromName = tbl.fromName or me.Name
+tbl.fromDisplay = tbl.fromDisplay or me.DisplayName
+tbl.jobId = roomId
+local r = httpCall("POST", SERVER_BASE .. "/send?jobId=" .. encRoom, tbl)
+if r and r.ok and tonumber(r.seq) then
+seenSeq[tonumber(r.seq)] = true
+end
+return r
+end
+Nova.OnSend = function(text, style)
+sendPayload({
+t = "global",
+msg = tostring(text),
+style = style,
+})
+end
+Nova.OnAdmin = function(action, target)
+sendPayload({
+t = "admin",
+action = tostring(action),
+target = tostring(target),
+})
+end
+local origDestroy = Nova.destroy
+Nova.destroy = function()
+pcall(function() sendPayload({t = "leave"}) end)
+origDestroy()
+end
+-- مراقبة انتهاء مدة الكتم التلقائي (30 دقيقة)
+task.spawn(function()
+while alive do
+task.wait(5)
+if not alive then break end
+for uname, untilTs in pairs(mutedUntil) do
+if os.time() >= untilTs then
+mutedUntil[uname] = nil
+muted[uname] = nil
+if uname == me.Name and delfile then pcall(delfile, MUTE_FILE) end
+Nova.addMessage("Bot", "انتهت مدة كتم " .. tostring(uname) .. ".")
+end
+end
+end
+end)
+-- نبضة اتصال أولية + تحديث كل 25 ثانية
+task.spawn(function()
+sendPayload({t = "hb"})
+while alive do
+task.wait(25)
+if not alive then break end
+sendPayload({t = "hb"})
+end
+end)
+-- استقبال الرسائل وأوامر الأدمن والمتصلين
+task.spawn(function()
+while alive do
+local pollUrl
+if firstSync then
+pollUrl = SERVER_BASE .. "/poll?jobId=" .. encRoom .. "&since=0&history=1"
+else
+pollUrl = SERVER_BASE .. "/poll?jobId=" .. encRoom .. "&since=" .. tostring(lastSeq)
+end
+local d = httpCall("GET", pollUrl, nil)
+if d and d.ok then
+local newSeq = tonumber(d.seq) or lastSeq
+if firstSync then
+firstSync = false
+lastSeq = newSeq
+for _, ev in ipairs(d.events or {}) do
+local sq = tonumber(ev.seq)
+if sq then seenSeq[sq] = true end
+end
+else
+for _, ev in ipairs(d.events or {}) do
+local sq = tonumber(ev.seq)
+if sq and sq > lastSeq then lastSeq = sq end
+if not sq or not seenSeq[sq] then
+if sq then seenSeq[sq] = true end
+local data = ev.data
+if type(data) == "table" and data.t ~= "hb" then
+local isSelf = (tonumber(data.fromId) == me.UserId and data.fromName == me.Name)
+if data.t == "global" or data.t == "chat" then
+if not isSelf and data.msg and tostring(data.msg) ~= "" then
+local rawName = tostring(data.fromName or "")
+local rawId = tonumber(data.fromId) or 0
+-- حماية ضد البوتات: رفض الهويات المزورة/الفارغة (باستثناء Web)
+if rawName ~= "" and (rawName == "Web" or rawId > 0) then
+local cleaned = cleanAndValidateBot(tostring(data.msg))
+if cleaned then
+local allowed = checkSpamAndBot(rawName, cleaned, false)
+if allowed then
+local sender = (rawName == "Web") and (data.fromDisplay or "الموقع") or (data.fromDisplay or rawName)
+Nova.addMessage(sender, cleaned, data.style)
+end
+end
+end
+end
+elseif data.t == "admin" then
+if not isSelf and data.action and data.target then
+Nova.applyAdmin(tostring(data.action), tostring(data.target))
+end
+elseif data.t == "leave" then
+if not isSelf and data.fromName then
+Nova.userLeft(tostring(data.fromName))
+end
+end
+end
+end
+end
+if newSeq > lastSeq then lastSeq = newSeq end
+end
+end
+-- مزامنة قائمة المتصلين
+local u = httpCall("GET", SERVER_BASE .. "/users?jobId=" .. encRoom, nil)
+if u and u.ok and type(u.users) == "table" then
+local activeMap = {}
+for _, usr in ipairs(u.users) do
+local uname = tostring(usr.name or "")
+if uname ~= "" then
+activeMap[uname] = true
+if not table.find(users, uname) then
+Nova.userJoined(uname)
+end
+end
+end
+for i = #users, 1, -1 do
+local uname = users[i]
+if uname ~= me.Name and not activeMap[uname] then
+Nova.userLeft(uname)
+end
+end
+end
+task.wait(2)
+end
+end)
 end)()

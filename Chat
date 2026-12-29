@@ -145,6 +145,7 @@ if style.emoji and style.emoji ~= "" then body_ = style.emoji .. " " .. body_ ..
 local c = ADMINS[name] and tostring(style.color or "#ffffff") or "#ffffff"
 if not c:match("^#%x%x%x%x%x%x$") then c = "#ffffff" end
 l.Text = '<font color="' .. c .. '">' .. body_ .. '</font>'
+if not chatOpen and unreadDot and name ~= me.Name then unreadDot.Visible = true end
 task.defer(function() list.CanvasPosition = Vector2.new(0, list.AbsoluteCanvasSize.Y) end)
 end
 -- مربع الكتابة
@@ -376,7 +377,8 @@ clearPreset()
 bg.Visible, panel.Visible = false, false
 pcall(writefile, "chatnova_bg.txt", "")
 end)
--- نخفي شات روبلوكس ونستعمل زره الأصلي
+-- نخفي شات روبلوكس ونحط زرنا الخاص نفس شكل ومكان زر شات روبلوكس بالضبط
+local GuiService = game:GetService("GuiService")
 for _, n in ipairs({"ChatWindowConfiguration", "ChatInputBarConfiguration"}) do
 pcall(function()
 local c = TextChatService:FindFirstChildOfClass(n)
@@ -384,17 +386,142 @@ saved[c] = c.Enabled
 c.Enabled = false
 end)
 end
-task.spawn(function()
-while alive do
-local ok, active = pcall(StarterGui.GetCore, StarterGui, "ChatActive")
-if ok then main.Visible = active and not banned[me.Name] end
-task.wait(0.1)
+local oldCoreChat
+pcall(function()
+oldCoreChat = StarterGui:GetCoreGuiEnabled(Enum.CoreGuiType.Chat)
+StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, false)
+end)
+local chatOpen = true
+local unreadDot
+local topChatBtn = new("TextButton", {
+Name = "NovaChatToggle",
+Size = off(44, 44),
+Position = off(68, 12),
+BackgroundColor3 = rgb(18, 18, 21),
+BackgroundTransparency = 0.25,
+BorderSizePixel = 0,
+Text = "",
+AutoButtonColor = false,
+ZIndex = 100,
+}, gui)
+round(topChatBtn, 22)
+local topChatStroke = new("UIStroke", {Color = white, Thickness = 1, Transparency = 0.82, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, topChatBtn)
+-- أيقونة فقاعة الشات نفس تصميم روبلوكس
+local bubbleIcon = new("Frame", {
+AnchorPoint = Vector2.new(0.5, 0.5),
+Position = UDim2.new(0.5, 0, 0.5, -1),
+Size = off(22, 17),
+BackgroundTransparency = 1,
+ZIndex = 101,
+}, topChatBtn)
+local bBody = new("Frame", {
+Size = off(22, 15),
+BackgroundColor3 = white,
+BackgroundTransparency = 1,
+ZIndex = 101,
+}, bubbleIcon)
+round(bBody, 5)
+local bStroke = new("UIStroke", {Color = white, Thickness = 1.8, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, bBody)
+local bTail = new("Frame", {
+Position = off(4, 12),
+Size = off(5, 5),
+Rotation = 45,
+BackgroundColor3 = white,
+BackgroundTransparency = 1,
+BorderSizePixel = 0,
+ZIndex = 101,
+}, bubbleIcon)
+for d = 0, 2 do
+local dotI = new("Frame", {
+Position = off(5 + d * 5, 6),
+Size = off(3, 3),
+BackgroundColor3 = white,
+BorderSizePixel = 0,
+ZIndex = 102,
+}, bBody)
+round(dotI, 2)
+end
+unreadDot = new("Frame", {
+Position = off(31, 7),
+Size = off(9, 9),
+BackgroundColor3 = rgb(255, 69, 58),
+BorderSizePixel = 0,
+Visible = false,
+ZIndex = 103,
+}, topChatBtn)
+round(unreadDot, 5)
+local function placeTopChatBtn()
+local inset = Vector2.new(0, 0)
+pcall(function() inset = GuiService:GetGuiInset() end)
+local y = inset.Y > 44 and math.floor((inset.Y - 44) / 2) or 12
+local x = 68
+-- نحاول نطابق مكان زر شات روبلوكس إذا كان موجود داخل CoreGui
+pcall(function()
+local cg = game:GetService("CoreGui")
+local tb = cg:FindFirstChild("TopBarApp")
+if tb then
+for _, o in ipairs(tb:GetDescendants()) do
+if o:IsA("GuiButton") and o.Name:lower():find("chat") and o.AbsoluteSize.X > 10 then
+x = math.floor(o.AbsolutePosition.X)
+y = math.floor(o.AbsolutePosition.Y)
+return
+end
+end
+end
+local unibar = cg:FindFirstChild("ExperienceChat")
+if unibar then
+local btn = unibar:FindFirstChild("ChatIcon", true)
+if btn and btn:IsA("GuiObject") and btn.AbsoluteSize.X > 10 then
+x = math.floor(btn.AbsolutePosition.X)
+y = math.floor(btn.AbsolutePosition.Y)
+end
 end
 end)
-pcall(StarterGui.SetCore, StarterGui, "ChatActive", true)
+topChatBtn.Position = off(x, y)
+end
+local function syncChatVisibility()
+local isBanned = banned[me.Name] == true
+main.Visible = chatOpen and not isBanned
+topChatBtn.Visible = not isBanned
+if chatOpen then
+unreadDot.Visible = false
+bBody.BackgroundTransparency = 0
+bTail.BackgroundTransparency = 0
+for _, ch in ipairs(bBody:GetChildren()) do
+if ch:IsA("Frame") then ch.BackgroundColor3 = rgb(18, 18, 21) end
+end
+topChatBtn.BackgroundTransparency = 0.08
+topChatStroke.Transparency = 0.55
+else
+bBody.BackgroundTransparency = 1
+bTail.BackgroundTransparency = 1
+for _, ch in ipairs(bBody:GetChildren()) do
+if ch:IsA("Frame") then ch.BackgroundColor3 = white end
+end
+topChatBtn.BackgroundTransparency = 0.25
+topChatStroke.Transparency = 0.82
+end
+end
+topChatBtn.Activated:Connect(function()
+chatOpen = not chatOpen
+syncChatVisibility()
+end)
+placeTopChatBtn()
+syncChatVisibility()
+local topPosConn = camera:GetPropertyChangedSignal("ViewportSize"):Connect(placeTopChatBtn)
+task.spawn(function()
+while alive do
+syncChatVisibility()
+task.wait(0.25)
+end
+end)
 function Nova.destroy()
 alive = false
 sizeConn:Disconnect()
+if topPosConn then pcall(function() topPosConn:Disconnect() end) end
+if oldCoreChat ~= nil then
+pcall(function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, oldCoreChat) end)
+end
 for c, v in pairs(saved) do pcall(function() c.Enabled = v end) end
 gui:Destroy()
 end
@@ -577,13 +704,25 @@ local HttpService = game:GetService("HttpService")
 local reqFn = (syn and syn.request) or (http and http.request) or http_request or request
 local roomId = (game.JobId and game.JobId ~= "") and game.JobId or "default_room"
 local encRoom = HttpService:UrlEncode(roomId)
+local function getAdminKey()
+local key = ""
+pcall(function()
+if isfile and isfile("chatnova_admin_key.txt") then
+key = (readfile("chatnova_admin_key.txt") or ""):match("^%s*(.-)%s*$") or ""
+end
+end)
+return key
+end
 local function httpCall(method, url, bodyTbl)
 local ok, res = pcall(function()
 if reqFn then
+local headers = {["Content-Type"] = "application/json"}
+local ak = getAdminKey()
+if ak ~= "" then headers["X-Admin-Key"] = ak end
 local opts = {
 Url = url,
 Method = method,
-Headers = {["Content-Type"] = "application/json"},
+Headers = headers,
 }
 if bodyTbl then opts.Body = HttpService:JSONEncode(bodyTbl) end
 return reqFn(opts)
@@ -594,7 +733,12 @@ return nil
 end)
 if not ok or not res then return nil end
 local code = tonumber(res.StatusCode or res.Status) or 0
-if code < 200 or code >= 300 or not res.Body then return nil end
+if not res.Body then return nil end
+if code < 200 or code >= 300 then
+local okE, errDec = pcall(function() return HttpService:JSONDecode(res.Body) end)
+if okE and type(errDec) == "table" then return errDec end
+return nil
+end
 local okJ, decoded = pcall(function() return HttpService:JSONDecode(res.Body) end)
 if okJ then return decoded end
 return nil
@@ -614,11 +758,14 @@ end
 return r
 end
 Nova.OnSend = function(text, style)
-sendPayload({
+local r = sendPayload({
 t = "global",
-msg = tostring(text),
+text = tostring(text),
 style = style,
 })
+if r and r.ok == false and r.error == "banned" then
+Nova.addMessage("Bot", r.message or "تم حظرك لمدة 30 دقيقة بسبب السبام.")
+end
 end
 Nova.OnAdmin = function(action, target)
 sendPayload({
@@ -666,13 +813,14 @@ local sq = tonumber(ev.seq)
 if sq and sq > lastSeq then lastSeq = sq end
 if not sq or not seenSeq[sq] then
 if sq then seenSeq[sq] = true end
-local data = ev.data
+local data = type(ev.data) == "table" and ev.data or ev
 if type(data) == "table" and data.t ~= "hb" then
 local isSelf = (tonumber(data.fromId) == me.UserId and data.fromName == me.Name)
+local txt = data.text or data.msg
 if data.t == "global" or data.t == "chat" then
-if not isSelf and data.msg and tostring(data.msg) ~= "" then
+if not isSelf and txt and tostring(txt) ~= "" then
 local sender = (data.fromName == "Web") and (data.fromDisplay or "الموقع") or (data.fromDisplay or data.fromName or "Player")
-Nova.addMessage(sender, tostring(data.msg), data.style)
+Nova.addMessage(sender, tostring(txt), data.style)
 end
 elseif data.t == "admin" then
 if not isSelf and data.action and data.target then
@@ -694,7 +842,7 @@ local u = httpCall("GET", SERVER_BASE .. "/users?jobId=" .. encRoom, nil)
 if u and u.ok and type(u.users) == "table" then
 local activeMap = {}
 for idx, usr in ipairs(u.users) do
-local uname = tostring(usr.name or "")
+local uname = type(usr) == "table" and tostring(usr.name or "") or tostring(usr or "")
 if uname ~= "" then
 activeMap[uname] = true
 if not table.find(users, uname) then

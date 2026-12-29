@@ -1,4 +1,4 @@
--- NOVA CHAT V2 (مع نظام حماية ضد البوتات + حماية ضد السبام وكتم تلقائي 30 دقيقة)
+-- NOVA CHAT V7 (إصلاح إخفاء النافذة بسبب ChatActive + زر دائري عائم CHAT + حماية سبام وبوت)
 local env = (getgenv and getgenv()) or _G
 if env.CHATNOVA then pcall(env.CHATNOVA.destroy) end -- يمسح النسخة القديمة
 local Players = game:GetService("Players")
@@ -12,157 +12,126 @@ local ADMINS = {MODEHR8 = true}
 local PASSWORD = "NOVA PP 000"
 local isAdmin = ADMINS[me.Name] == true
 local muted, mutedUntil, flipped, banned = {}, {}, {}, {}
-local myColor, myEmoji = "#ffe600", ""
--- === إعدادات الحماية (ضد السبام وضد البوتات) ===
-local SPAM_MUTE_SECONDS = 1800  -- كتم نص ساعه (30 دقيقة)
-local SPAM_WINDOW = 5           -- مدة المراقبة بالثواني
-local SPAM_MAX_MSGS = 4         -- أكثر من 4 رسائل خلال 5 ثواني = سبام
-local SPAM_REPEAT_MAX = 3       -- تكرار نفس الرسالة 3 مرات متتالية = سبام
-local MIN_MSG_INTERVAL = 1.0    -- أقل فرق بين رسالتين (ثانية)
-local BOT_BURST_INTERVAL = 0.45 -- فرق سريع جداً (توقيع بوت)
-local MAX_MSG_LEN = 250         -- أقصى طول للرسالة
-local MAX_NEWLINES = 4          -- أقصى عدد أسطر بالرسالة
-local MUTE_FILE = "chatnova_spam_mute.txt"
-local msgHistory = {} -- [name] = { times = {}, lastText = "", repeatCount = 0, lastAt = 0 }
--- قراءة الكتم المحفوظ للاعب المحلي حتى ما يروح اذا طلع ورجع
-if isfile and readfile and isfile(MUTE_FILE) then
-local okR, raw = pcall(readfile, MUTE_FILE)
-if okR and raw then
-local untilTs = tonumber(raw)
-if untilTs and untilTs > os.time() then
+local Shield = {
+muteSec = 1800,
+window = 5,
+maxMsgs = 4,
+maxRepeat = 3,
+minGap = 1.0,
+botGap = 0.45,
+maxLen = 250,
+maxLines = 4,
+file = "chatnova_spam_mute.txt",
+hist = {},
+}
+function Shield.fmt(sec)
+sec = math.max(0, math.floor(sec or 0))
+return string.format("%02d:%02d", math.floor(sec / 60), sec % 60)
+end
+function Shield.loadMute()
+if not (isfile and readfile) then return end
+local okE, ex = pcall(isfile, Shield.file)
+if not (okE and ex) then return end
+local okR, raw = pcall(readfile, Shield.file)
+if not (okR and raw) then return end
+local ts = tonumber(raw)
+if ts and ts > os.time() then
 muted[me.Name] = true
-mutedUntil[me.Name] = untilTs
-else
-pcall(delfile, MUTE_FILE)
+mutedUntil[me.Name] = ts
+elseif delfile then
+pcall(delfile, Shield.file)
 end
 end
-end
-local function formatRemaining(sec)
-sec = math.max(0, math.floor(sec))
-local m = math.floor(sec / 60)
-local s = sec % 60
-return string.format("%02d:%02d", m, s)
-end
-local function isPlayerMuted(name)
+function Shield.isMuted(name)
 if ADMINS[name] then return false, 0 end
-local untilTs = mutedUntil[name]
-if untilTs then
-local rem = untilTs - os.time()
+local ts = mutedUntil[name]
+if ts then
+local rem = ts - os.time()
 if rem > 0 then
 return true, rem
-else
+end
 mutedUntil[name] = nil
 muted[name] = nil
 if name == me.Name and delfile then
-pcall(delfile, MUTE_FILE)
+pcall(delfile, Shield.file)
 end
 end
-end
-if muted[name] then
-return true, 0
-end
+if muted[name] then return true, 0 end
 return false, 0
 end
-local function applySpamMute(name, reason, notifyChat)
+function Shield.mute(name, reason)
 if ADMINS[name] or name == "Bot" then return end
-local untilTs = os.time() + SPAM_MUTE_SECONDS
+local ts = os.time() + Shield.muteSec
 muted[name] = true
-mutedUntil[name] = untilTs
+mutedUntil[name] = ts
 if name == me.Name and writefile then
-pcall(writefile, MUTE_FILE, tostring(untilTs))
+pcall(writefile, Shield.file, tostring(ts))
 end
-if notifyChat and Nova.addMessage then
-local r = reason or "السبام"
-Nova.addMessage("Bot", "تم كتم " .. tostring(name) .. " لمدة 30 دقيقة بسبب " .. r .. ".")
+if Nova.addMessage then
+Nova.addMessage("Bot", "تم كتم " .. tostring(name) .. " لمدة 30 دقيقة بسبب " .. tostring(reason or "السبام") .. ".")
 end
 end
-local function cleanAndValidateBot(rawText)
+function Shield.clean(rawText)
 if type(rawText) ~= "string" then return nil, "رسالة غير صالحة" end
--- إزالة محارف التحكم والمحارف المخفية اللي تستخدمها البوتات
-local cleaned = rawText:gsub("[%z-\8	
--W]", "")
-cleaned = cleaned:gsub("
-8[9-c]", "") -- zero-width chars
-cleaned = cleaned:gsub("^%s+", ""):gsub("%s+$", "")
-if cleaned == "" then return nil, "فارغة" end
--- منع الرسائل الطويلة جداً (إغراق)
-if #cleaned > MAX_MSG_LEN then
-return nil, "الرسالة طويلة جداً (حماية ضد الإغراق)"
+local s = rawText:gsub("^%s+", ""):gsub("%s+$", "")
+if s == "" then return nil, "فارغة" end
+if #s > Shield.maxLen then return nil, "الرسالة طويلة جداً (حماية ضد الإغراق)" end
+local _, nl = s:gsub("\n", "\n")
+if nl > Shield.maxLines then return nil, "كثرة الأسطر (حماية ضد البوتات)" end
+return s, nil
 end
--- منع إغراق الأسطر الجديدة
-local _, nlCount = cleaned:gsub("
-", "
-")
-if nlCount > MAX_NEWLINES then
-return nil, "كثرة الأسطر (حماية ضد البوتات)"
-end
-return cleaned, nil
-end
-local function isLinkSpam(text)
-local low = text:lower()
-if low:find("discord%.gg/") or low:find("t%.me/") or low:find("https?://") then
-return true
-end
-return false
-end
--- يرجع: allowed (bool), blockReason (string|nil), didMute (bool)
-local function checkSpamAndBot(name, text, isLocal)
+function Shield.check(name, text, isLocal)
 if ADMINS[name] or name == "Bot" then return true, nil, false end
-local isM, rem = isPlayerMuted(name)
-if isM then
-if rem > 0 then
-return false, "مكتوم بسبب السبام. المتبقي: " .. formatRemaining(rem), false
+local m, rem = Shield.isMuted(name)
+if m then
+local msg = (rem > 0) and ("مكتوم بسبب السبام. المتبقي: " .. Shield.fmt(rem)) or "انت بلعت ميوت."
+return false, msg, false
 end
-return false, "انت بلعت ميوت.", false
+local low = text:lower()
+if low:find("discord.gg/", 1, true) or low:find("t.me/", 1, true) or low:find("http://", 1, true) or low:find("https://", 1, true) then
+return false, "الروابط ممنوعة بالشات.", false
 end
 local now = os.clock()
-local st = msgHistory[name]
+local st = Shield.hist[name]
 if not st then
-st = {times = {}, lastText = "", repeatCount = 0, lastAt = 0}
-msgHistory[name] = st
+st = {times = {}, last = "", rep = 0, at = 0}
+Shield.hist[name] = st
 end
--- فحص سرعة بوت خارقة
-local diff = now - (st.lastAt or 0)
-if st.lastAt > 0 and diff < BOT_BURST_INTERVAL then
-applySpamMute(name, "إرسال سريع يشبه البوتات", true)
-return false, "تم كتمك 30 دقيقة بسبب الإرسال السريع (حماية ضد البوتات).", true
+if st.at > 0 and (now - st.at) < Shield.botGap then
+Shield.mute(name, "الإرسال السريع (بوت)")
+return false, "تم كتمك 30 دقيقة بسبب الإرسال السريع.", true
 end
--- فاصل بسيط للرسائل المتتالية (تحذير بدون كتم فوري)
-if isLocal and st.lastAt > 0 and diff < MIN_MSG_INTERVAL then
+if isLocal and st.at > 0 and (now - st.at) < Shield.minGap then
 return false, "تمهّل شوية قبل لا تدز رسالة ثانية.", false
 end
--- فحص الروابط المزعجة
-if isLinkSpam(text) then
-return false, "الروابط ممنوعة بالشات (حماية ضد البوتات والسبام).", false
-end
--- فحص التكرار المتطابق
-local norm = text:lower():gsub("%s+", " ")
-if norm == st.lastText then
-st.repeatCount = st.repeatCount + 1
+local norm = low:gsub("%s+", " ")
+if norm == st.last then
+st.rep = st.rep + 1
 else
-st.lastText = norm
-st.repeatCount = 1
+st.last = norm
+st.rep = 1
 end
-if st.repeatCount >= SPAM_REPEAT_MAX then
-applySpamMute(name, "تكرار نفس الرسالة (سبام)", true)
-return false, "تم كتمك 30 دقيقة بسبب تكرار الرسالة (سبام).", true
+if st.rep >= Shield.maxRepeat then
+Shield.mute(name, "تكرار الرسالة (سبام)")
+return false, "تم كتمك 30 دقيقة بسبب تكرار الرسالة.", true
 end
--- فحص عدد الرسائل خلال النافذة الزمنية
 local kept = {}
 for _, t in ipairs(st.times) do
-if (now - t) <= SPAM_WINDOW then
+if (now - t) <= Shield.window then
 table.insert(kept, t)
 end
 end
 table.insert(kept, now)
 st.times = kept
-st.lastAt = now
-if #st.times > SPAM_MAX_MSGS then
-applySpamMute(name, "السبام", true)
+st.at = now
+if #st.times > Shield.maxMsgs then
+Shield.mute(name, "السبام")
 return false, "تم كتمك 30 دقيقة بسبب السبام.", true
 end
 return true, nil, false
 end
+Shield.loadMute()
+local myColor, myEmoji = "#ffe600", ""
 local rgb, off = Color3.fromRGB, UDim2.fromOffset
 local white = rgb(255, 255, 255)
 local function new(class, props, parent)
@@ -486,22 +455,17 @@ local function submit()
 local text = input.Text:match("^%s*(.-)%s*$")
 input.Text = ""
 if text == "" or banned[me.Name] then return end
-local isCmd = (text:sub(1, 1) == "/")
-if not isCmd then
-local isM, rem = isPlayerMuted(me.Name)
-if isM then
-if rem > 0 then
-Nova.addMessage("Bot", "أنت مكتوم بسبب السبام. المتبقي: " .. formatRemaining(rem) .. ".")
-else
-Nova.addMessage("Bot", "انت بلعت ميوت.")
-end
+if text:sub(1, 1) ~= "/" then
+local m, rem = Shield.isMuted(me.Name)
+if m then
+Nova.addMessage("Bot", (rem > 0) and ("أنت مكتوم بسبب السبام. المتبقي: " .. Shield.fmt(rem) .. ".") or "انت بلعت ميوت.")
 return
 end
 end
 if text == "/help" then
 Nova.addMessage("Bot", "/help الأوامر - /online المتصلين - /clear مسح الشات - /shield حالة الحماية")
 elseif text == "/shield" then
-Nova.addMessage("Bot", "الحماية مفعّلة: ضد البوتات + ضد السبام (كتم تلقائي 30 دقيقة).")
+Nova.addMessage("Bot", "الحماية مفعّلة: ضد البوتات + ضد السبام (كتم 30 دقيقة).")
 elseif text == "/online" then
 Nova.addMessage("Bot", table.concat(users, "، "))
 elseif text == "/clear" then
@@ -509,18 +473,14 @@ for _, c in ipairs(list:GetChildren()) do
 if c:IsA("Frame") then c:Destroy() end
 end
 else
-local cleaned, badReason = cleanAndValidateBot(text)
+local cleaned, bad = Shield.clean(text)
 if not cleaned then
-if badReason ~= "فارغة" then
-Nova.addMessage("Bot", badReason)
-end
+if bad ~= "فارغة" then Nova.addMessage("Bot", bad) end
 return
 end
-local allowed, reason, didMute = checkSpamAndBot(me.Name, cleaned, true)
-if not allowed then
-if not didMute and reason then
-Nova.addMessage("Bot", reason)
-end
+local okSend, reason, didMute = Shield.check(me.Name, cleaned, true)
+if not okSend then
+if not didMute and reason then Nova.addMessage("Bot", reason) end
 return
 end
 text = cleaned
@@ -559,21 +519,48 @@ saved[c] = c.Enabled
 c.Enabled = false
 end)
 end
+-- إظهار نافذة الشات مباشرة + زر دائري عائم للفتح والإغلاق بدون الاعتماد على ChatActive
+main.Visible = not banned[me.Name]
+local _chatToggleBtn = new("TextButton", {
+Name = "ChatNovaToggle",
+Size = UDim2.fromOffset(48, 48),
+Position = UDim2.fromOffset(12, 180),
+BackgroundColor3 = rgb(18, 20, 26),
+BackgroundTransparency = 0.12,
+BorderSizePixel = 0,
+Text = "CHAT",
+TextColor3 = white,
+Font = Enum.Font.GothamBlack,
+TextSize = 11,
+AutoButtonColor = false,
+Active = true,
+Draggable = true,
+ZIndex = 90,
+}, gui)
+round(_chatToggleBtn, 24)
+stroke(_chatToggleBtn, 1.5, 0.15)
+_chatToggleBtn.Activated:Connect(function()
+if banned[me.Name] then
+main.Visible = false
+return
+end
+main.Visible = not main.Visible
+end)
 task.spawn(function()
 while alive do
-local ok, active = pcall(StarterGui.GetCore, StarterGui, "ChatActive")
-if ok then main.Visible = active and not banned[me.Name] end
-task.wait(0.1)
+if banned[me.Name] then
+main.Visible = false
+end
+task.wait(0.5)
 end
 end)
-pcall(StarterGui.SetCore, StarterGui, "ChatActive", true)
 function Nova.destroy()
 alive = false
 sizeConn:Disconnect()
 for c, v in pairs(saved) do pcall(function() c.Enabled = v end) end
 gui:Destroy()
 end
-Nova.addMessage("Bot", "اكتب /help للأوامر. الحماية ضد البوتات والسبام (كتم 30 دقيقة) مفعّلة.")
+Nova.addMessage("Bot", "اكتب /help للأوامر.")
 Nova.userJoined(me.Name)
 pcall(function()
 local v = readfile("chatnova_bg.txt")
@@ -587,16 +574,13 @@ function Nova.applyAdmin(action, target)
 if ADMINS[target] then return end
 if action == "mute" then
 muted[target] = true
-mutedUntil[target] = os.time() + SPAM_MUTE_SECONDS
-if target == me.Name and writefile then pcall(writefile, MUTE_FILE, tostring(mutedUntil[target])) end
+mutedUntil[target] = os.time() + Shield.muteSec
+if target == me.Name and writefile then pcall(writefile, Shield.file, tostring(mutedUntil[target])) end
 elseif action == "unmute" then
 muted[target] = nil
 mutedUntil[target] = nil
-if msgHistory[target] then
-msgHistory[target].times = {}
-msgHistory[target].repeatCount = 0
-end
-if target == me.Name and delfile then pcall(delfile, MUTE_FILE) end
+Shield.hist[target] = nil
+if target == me.Name and delfile then pcall(delfile, Shield.file) end
 elseif action == "flip" then flipped[target] = not flipped[target] or nil
 elseif action == "ban" or action == "unban" then
 banned[target] = action == "ban" or nil
@@ -817,21 +801,6 @@ Nova.destroy = function()
 pcall(function() sendPayload({t = "leave"}) end)
 origDestroy()
 end
--- مراقبة انتهاء مدة الكتم التلقائي (30 دقيقة)
-task.spawn(function()
-while alive do
-task.wait(5)
-if not alive then break end
-for uname, untilTs in pairs(mutedUntil) do
-if os.time() >= untilTs then
-mutedUntil[uname] = nil
-muted[uname] = nil
-if uname == me.Name and delfile then pcall(delfile, MUTE_FILE) end
-Nova.addMessage("Bot", "انتهت مدة كتم " .. tostring(uname) .. ".")
-end
-end
-end
-end)
 -- نبضة اتصال أولية + تحديث كل 25 ثانية
 task.spawn(function()
 sendPayload({t = "hb"})
@@ -871,17 +840,13 @@ if type(data) == "table" and data.t ~= "hb" then
 local isSelf = (tonumber(data.fromId) == me.UserId and data.fromName == me.Name)
 if data.t == "global" or data.t == "chat" then
 if not isSelf and data.msg and tostring(data.msg) ~= "" then
-local rawName = tostring(data.fromName or "")
-local rawId = tonumber(data.fromId) or 0
--- حماية ضد البوتات: رفض الهويات المزورة/الفارغة (باستثناء Web)
-if rawName ~= "" and (rawName == "Web" or rawId > 0) then
-local cleaned = cleanAndValidateBot(tostring(data.msg))
-if cleaned then
-local allowed = checkSpamAndBot(rawName, cleaned, false)
-if allowed then
-local sender = (rawName == "Web") and (data.fromDisplay or "الموقع") or (data.fromDisplay or rawName)
-Nova.addMessage(sender, cleaned, data.style)
-end
+local rn = tostring(data.fromName or "")
+local ri = tonumber(data.fromId) or 0
+if rn ~= "" and (rn == "Web" or ri > 0) then
+local cl = Shield.clean(tostring(data.msg))
+if cl and Shield.check(rn, cl, false) then
+local sender = (rn == "Web") and (data.fromDisplay or "الموقع") or (data.fromDisplay or rn)
+Nova.addMessage(sender, cl, data.style)
 end
 end
 end

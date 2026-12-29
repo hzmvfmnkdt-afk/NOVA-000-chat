@@ -377,8 +377,7 @@ clearPreset()
 bg.Visible, panel.Visible = false, false
 pcall(writefile, "chatnova_bg.txt", "")
 end)
--- نخفي شات روبلوكس ونحط زرنا الخاص نفس شكل ومكان زر شات روبلوكس بالضبط
-local GuiService = game:GetService("GuiService")
+-- نخفي شات روبلوكس ونحط زر شات مستقل مربع فوك يمين (أسود بإطار أبيض)
 for _, n in ipairs({"ChatWindowConfiguration", "ChatInputBarConfiguration"}) do
 pcall(function()
 local c = TextChatService:FindFirstChildOfClass(n)
@@ -386,54 +385,51 @@ saved[c] = c.Enabled
 c.Enabled = false
 end)
 end
-local oldCoreChat
-pcall(function()
-oldCoreChat = StarterGui:GetCoreGuiEnabled(Enum.CoreGuiType.Chat)
-StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, false)
-end)
 local chatOpen = true
 local unreadDot
-local topChatBtn = new("TextButton", {
-Name = "NovaChatToggle",
-Size = off(44, 44),
-Position = off(68, 12),
-BackgroundColor3 = rgb(18, 18, 21),
-BackgroundTransparency = 0.25,
+do
+local toggleBtn = new("TextButton", {
+Name = "NovaChatSquare",
+AnchorPoint = Vector2.new(1, 0),
+Position = UDim2.new(1, -12, 0, 12),
+Size = off(40, 40),
+BackgroundColor3 = rgb(14, 14, 17),
+BackgroundTransparency = 0.05,
 BorderSizePixel = 0,
 Text = "",
 AutoButtonColor = false,
 ZIndex = 100,
 }, gui)
-round(topChatBtn, 22)
-local topChatStroke = new("UIStroke", {Color = white, Thickness = 1, Transparency = 0.82, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, topChatBtn)
--- أيقونة فقاعة الشات نفس تصميم روبلوكس
-local bubbleIcon = new("Frame", {
+round(toggleBtn, 9)
+stroke(toggleBtn, 1.6, 0)
+-- علامة الشات البيضاء
+local icon = new("Frame", {
 AnchorPoint = Vector2.new(0.5, 0.5),
 Position = UDim2.new(0.5, 0, 0.5, -1),
-Size = off(22, 17),
+Size = off(20, 15),
 BackgroundTransparency = 1,
 ZIndex = 101,
-}, topChatBtn)
+}, toggleBtn)
 local bBody = new("Frame", {
-Size = off(22, 15),
+Size = off(20, 13),
 BackgroundColor3 = white,
 BackgroundTransparency = 1,
 ZIndex = 101,
-}, bubbleIcon)
-round(bBody, 5)
-local bStroke = new("UIStroke", {Color = white, Thickness = 1.8, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, bBody)
+}, icon)
+round(bBody, 4)
+new("UIStroke", {Color = white, Thickness = 1.6, ApplyStrokeMode = Enum.ApplyStrokeMode.Border}, bBody)
 local bTail = new("Frame", {
-Position = off(4, 12),
+Position = off(4, 10),
 Size = off(5, 5),
 Rotation = 45,
 BackgroundColor3 = white,
 BackgroundTransparency = 1,
 BorderSizePixel = 0,
 ZIndex = 101,
-}, bubbleIcon)
+}, icon)
 for d = 0, 2 do
 local dotI = new("Frame", {
-Position = off(5 + d * 5, 6),
+Position = off(4 + d * 5, 5),
 Size = off(3, 3),
 BackgroundColor3 = white,
 BorderSizePixel = 0,
@@ -442,86 +438,48 @@ ZIndex = 102,
 round(dotI, 2)
 end
 unreadDot = new("Frame", {
-Position = off(31, 7),
-Size = off(9, 9),
+Position = off(29, 4),
+Size = off(8, 8),
 BackgroundColor3 = rgb(255, 69, 58),
 BorderSizePixel = 0,
 Visible = false,
 ZIndex = 103,
-}, topChatBtn)
-round(unreadDot, 5)
-local function placeTopChatBtn()
-local inset = Vector2.new(0, 0)
-pcall(function() inset = GuiService:GetGuiInset() end)
-local y = inset.Y > 44 and math.floor((inset.Y - 44) / 2) or 12
-local x = 68
--- نحاول نطابق مكان زر شات روبلوكس إذا كان موجود داخل CoreGui
-pcall(function()
-local cg = game:GetService("CoreGui")
-local tb = cg:FindFirstChild("TopBarApp")
-if tb then
-for _, o in ipairs(tb:GetDescendants()) do
-if o:IsA("GuiButton") and o.Name:lower():find("chat") and o.AbsoluteSize.X > 10 then
-x = math.floor(o.AbsolutePosition.X)
-y = math.floor(o.AbsolutePosition.Y)
-return
-end
-end
-end
-local unibar = cg:FindFirstChild("ExperienceChat")
-if unibar then
-local btn = unibar:FindFirstChild("ChatIcon", true)
-if btn and btn:IsA("GuiObject") and btn.AbsoluteSize.X > 10 then
-x = math.floor(btn.AbsolutePosition.X)
-y = math.floor(btn.AbsolutePosition.Y)
-end
-end
-end)
-topChatBtn.Position = off(x, y)
-end
-local function syncChatVisibility()
-local isBanned = banned[me.Name] == true
-main.Visible = chatOpen and not isBanned
-topChatBtn.Visible = not isBanned
+}, toggleBtn)
+round(unreadDot, 4)
+local function syncBtn()
+local isBan = banned[me.Name] == true
+main.Visible = chatOpen and not isBan
+toggleBtn.Visible = not isBan
 if chatOpen then
 unreadDot.Visible = false
 bBody.BackgroundTransparency = 0
 bTail.BackgroundTransparency = 0
 for _, ch in ipairs(bBody:GetChildren()) do
-if ch:IsA("Frame") then ch.BackgroundColor3 = rgb(18, 18, 21) end
+if ch:IsA("Frame") then ch.BackgroundColor3 = rgb(14, 14, 17) end
 end
-topChatBtn.BackgroundTransparency = 0.08
-topChatStroke.Transparency = 0.55
 else
 bBody.BackgroundTransparency = 1
 bTail.BackgroundTransparency = 1
 for _, ch in ipairs(bBody:GetChildren()) do
 if ch:IsA("Frame") then ch.BackgroundColor3 = white end
 end
-topChatBtn.BackgroundTransparency = 0.25
-topChatStroke.Transparency = 0.82
 end
 end
-topChatBtn.Activated:Connect(function()
+toggleBtn.Activated:Connect(function()
 chatOpen = not chatOpen
-syncChatVisibility()
+syncBtn()
 end)
-placeTopChatBtn()
-syncChatVisibility()
-local topPosConn = camera:GetPropertyChangedSignal("ViewportSize"):Connect(placeTopChatBtn)
+syncBtn()
 task.spawn(function()
 while alive do
-syncChatVisibility()
+syncBtn()
 task.wait(0.25)
 end
 end)
+end
 function Nova.destroy()
 alive = false
 sizeConn:Disconnect()
-if topPosConn then pcall(function() topPosConn:Disconnect() end) end
-if oldCoreChat ~= nil then
-pcall(function() StarterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Chat, oldCoreChat) end)
-end
 for c, v in pairs(saved) do pcall(function() c.Enabled = v end) end
 gui:Destroy()
 end

@@ -1,4 +1,4 @@
--- NOVA CHAT V7 (إصلاح إخفاء النافذة بسبب ChatActive + زر دائري عائم CHAT + حماية سبام وبوت)
+-- NOVA CHAT V8 (توافق Lua/Luau كامل بدون += + إصلاح ChatActive + زر عائم CHAT + حماية سبام وبوت)
 local env = (getgenv and getgenv()) or _G
 if env.CHATNOVA then pcall(env.CHATNOVA.destroy) end -- يمسح النسخة القديمة
 local Players = game:GetService("Players")
@@ -230,7 +230,7 @@ local count = 0
 function Nova.addMessage(name, text, style)
 if not alive or banned[name] then return end
 style = style or {}
-count += 1
+count = count + 1
 local rows = {}
 for , c in ipairs(list:GetChildren()) do
 if c:IsA("Frame") then table.insert(rows, c) end
@@ -255,7 +255,7 @@ local nw = game:GetService("TextService"):GetTextSize(shown, 18, Enum.Font.Gotha
 local n = label(row, x, 0, nw, isBot and 22 or 28, shown, 18)
 n.TextWrapped, n.TextXAlignment = false, Enum.TextXAlignment.Left
 if isBot then n.TextColor3 = hex("ff3b3b") else paint(n, ADMINS[name] and style.nameColor or 9) end
-x += nw
+x = x + nw
 local l = label(row, x, 0, 0, 0, "", 18)
 l.Size, l.AutomaticSize = UDim2.new(1, -x, 0, isBot and 0 or 28), Enum.AutomaticSize.Y
 l.RichText, l.TextXAlignment, l.TextStrokeTransparency = true, Enum.TextXAlignment.Left, 0.6
@@ -889,3 +889,4 @@ task.wait(2)
 end
 end)
 end)()
+-- END_NOVA_CHAT_V8

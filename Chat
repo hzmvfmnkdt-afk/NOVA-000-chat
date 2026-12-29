@@ -1,4 +1,4 @@
--- NOVA CHAT V9 (إصلاح نهائي: حذف كل أسماء _ و body_ اللي كانت تنحذف بالنسخ + توافق كامل)
+-- NOVA CHAT V10 (استبدال كل \n بـ string.char(10) + بدون أي _ + إصلاح ChatActive + زر CHAT + حماية سبام وبوت)
 local env = (getgenv and getgenv()) or _G
 if env.CHATNOVA then pcall(env.CHATNOVA.destroy) end -- يمسح النسخة القديمة
 local Players = game:GetService("Players")
@@ -76,7 +76,7 @@ if type(rawText) ~= "string" then return nil, "رسالة غير صالحة" end
 local s = rawText:gsub("^%s+", ""):gsub("%s+$", "")
 if s == "" then return nil, "فارغة" end
 if #s > Shield.maxLen then return nil, "الرسالة طويلة جداً (حماية ضد الإغراق)" end
-local dummyStr, nl = s:gsub("\n", "\n")
+local dummyStr, nl = s:gsub(string.char(10), string.char(10))
 if nl > Shield.maxLines then return nil, "كثرة الأسطر (حماية ضد البوتات)" end
 return s, nil
 end
@@ -381,7 +381,7 @@ for idx, b in ipairs(presetButtons) do b.Visible = mode == "bg" end
 for idx, b in ipairs(sizeButtons) do b.Visible = mode == "users" end
 title.Text = mode == "users" and ("المتصلين: " .. #users) or "الخلفية"
 content.Visible = mode == "users"
-content.Text = table.concat(users, "\n")
+content.Text = table.concat(users, string.char(10))
 idBox.Visible, apply.Visible, reset.Visible = mode == "bg", mode == "bg", mode == "bg"
 end
 local function toggle(m)
@@ -889,4 +889,4 @@ task.wait(2)
 end
 end)
 end)()
--- END_NOVA_CHAT_V9
+-- END_NOVA_CHAT_V10
